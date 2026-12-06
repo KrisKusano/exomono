@@ -1,0 +1,14 @@
+# ExoMono Bazel configuration (Windows + Bzlmod + Python 3.12)
+common --enable_bzlmod
+common --lockfile_mode=update
+
+# Show detailed errors on test failures
+test --test_output=errors
+
+# Exclude live network integration tests by default (`bazel test //...` is fast & offline)
+test --test_tag_filters=-integration
+
+# Preset for live MAST / Gaia DR4 integration benchmark tests:
+#   bazelisk test //... --config=integration
+test:integration --test_tag_filters=integration
+test:integration --test_output=all
