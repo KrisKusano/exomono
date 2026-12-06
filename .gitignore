@@ -1,0 +1,36 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Bazel outputs
+bazel-*
+/bazel-*
+
+# Local data cache, databases & generated outputs
+cache/
+data_cache/
+outputs/
+*.db
+*.db-journal
+*.db-wal
+*.fits
+*.fit
+*.parquet
+
+# Secrets & local environment
+.env
+.env.local
+*.pem
+*.key
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
