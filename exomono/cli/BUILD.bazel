@@ -19,3 +19,18 @@ py_binary(
         "@pypi//absl_py",
     ],
 )
+
+py_binary(
+    name = "predict_gaia",
+    srcs = ["predict_gaia.py"],
+    deps = [
+        ":init",
+        "//exomono:config",
+        "//exomono/data:gaia_dr4",
+        "//exomono/data:tess",
+        "//exomono/detect:astrometry_predict",
+        "//exomono/storage:cache_manager",
+        "//exomono/storage:db",
+        "@pypi//absl_py",
+    ],
+)
