@@ -1,0 +1,31 @@
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+
+package(default_visibility = ["//visibility:public"])
+
+py_library(
+    name = "init",
+    srcs = ["__init__.py"],
+)
+
+py_library(
+    name = "astrometry_predict",
+    srcs = ["astrometry_predict.py"],
+    deps = [
+        ":init",
+        "//exomono/data:gaia_dr4",
+        "@pypi//numpy",
+        "@pypi//pydantic",
+    ],
+)
+
+py_test(
+    name = "astrometry_predict_test",
+    size = "medium",
+    srcs = ["astrometry_predict_test.py"],
+    deps = [
+        ":astrometry_predict",
+        "//exomono/data:gaia_dr4",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)
