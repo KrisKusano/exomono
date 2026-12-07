@@ -19,6 +19,7 @@ from typing import Any
 import xml.etree.ElementTree as ET
 
 from absl import logging
+from astropy.coordinates import angular_separation
 from astropy.time import Time
 import httpx
 import numpy as np
@@ -184,14 +185,14 @@ def propagate_position_deg(
 def angular_separation_arcsec(
     ra1_deg: float, dec1_deg: float, ra2_deg: float, dec2_deg: float
 ) -> float:
-    """Haversine angular separation between two sky positions in arcseconds."""
-    r1, d1 = math.radians(ra1_deg), math.radians(dec1_deg)
-    r2, d2 = math.radians(ra2_deg), math.radians(dec2_deg)
-    sd = math.sin((d2 - d1) / 2.0)
-    sr = math.sin((r2 - r1) / 2.0)
-    a = sd * sd + math.cos(d1) * math.cos(d2) * sr * sr
-    c = 2.0 * math.asin(min(1.0, math.sqrt(a)))
-    return math.degrees(c) * 3600.0
+    """Angular separation between two sky positions in arcseconds via Astropy."""
+    sep_rad = angular_separation(
+        math.radians(ra1_deg),
+        math.radians(dec1_deg),
+        math.radians(ra2_deg),
+        math.radians(dec2_deg),
+    )
+    return float(math.degrees(sep_rad) * 3600.0)
 
 
 class GaiaDR4Client:

@@ -8,8 +8,13 @@ from exomono.data import tess
 
 class TessDataTest(absltest.TestCase):
 
-    def test_tess_quality_flag_bit_values_not_swapped(self):
-        # SPOC spec: Bit 5 (value 16) = Argabrightening; Bit 6 (value 32) = Desat.
+    def test_tess_quality_flag_constants_match_spoc_spec(self):
+        """Regression guard ensuring our module constants stay mapped to SPOC Table 28.
+
+        Prevents accidental refactoring swaps between Bit 5 (Argabrightening=16)
+        and Bit 6 (Reaction Wheel Desaturation / momentum dump=32).
+        Source: TESS Science Data Products Description (EXP-TESS-ARC-ICD-0014).
+        """
         self.assertEqual(tess.FLAG_ARGABRIGHTENING, 16)
         self.assertEqual(tess.FLAG_DESAT, 32)
         self.assertEqual(tess.FLAG_MANUAL_EXCLUDE, 128)

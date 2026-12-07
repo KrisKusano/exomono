@@ -16,22 +16,40 @@ from exomono.storage import db
 class GaiaDR4Test(parameterized.TestCase):
 
     def test_gaia_tcb_to_btjd_conversion(self):
-        # J2017.5 in TCB is JD 2457936.875; TCB - TDB ~ 19.8 s (~0.00023 d).
+        # Reference derivation & sources:
+        # - Julian year epoch: JD(J2017.5) = 2451545.0 + 17.5 * 365.25 = 2457936.875
+        #   (https://docs.astropy.org/en/stable/time/)
+        # - TESS BTJD = BJD_TDB - 2457000.0
+        #   (TESS Science Data Products Description, EXP-TESS-ARC-ICD-0014:
+        #    https://archive.stsci.edu/missions/tess/doc/EXP-TESS-ARC-ICD-0014.pdf)
+        # - Relativistic TCB - TDB drift (L_B = 1.550519768e-8 since 1977-01-01,
+        #   IAU 2006 Res. B3: https://www.iau.org/static/resolutions/IAU2006_Resol3.pdf)
+        #   gives ~19.8 s (~0.00023 d) at J2017.5 -> BTJD ~ 936.87477.
         btjd = gaia_dr4.gaia_tcb_days_to_btjd(0.0, ref_epoch_jyear=2017.5)
-        self.assertAlmostEqual(btjd, 936.875, places=3)
+        self.assertAlmostEqual(btjd, 936.87477, places=4)
         # Adding 100.0 TCB days advances BTJD by ~100.0 days.
         btjd_plus_100 = gaia_dr4.gaia_tcb_days_to_btjd(100.0, ref_epoch_jyear=2017.5)
         self.assertAlmostEqual(btjd_plus_100 - btjd, 100.0, places=4)
 
+    # Analytical blended-EB magnitude limit:
+    #   Delta_m_max = 2.5 * log10(delta_EB_max / delta_obs) + safety_margin
+    # Sources:
+    # - Ciardi et al. (2015), ApJ 805, 16 (https://ui.adsabs.harvard.edu/abs/2015ApJ...805...16C)
+    # - Giacalone et al. (2021), AJ 161, 24 (https://ui.adsabs.harvard.edu/abs/2021AJ....161...24G)
+    # Representative depth regimes with delta_EB_max=1.0 and safety_margin=0.5 mag:
+    # - 500 ppm (super-Earth scale): 2.5*log10(2000) + 0.5 = 8.7526 mag
+    # - 4500 ppm (TOI-2180 b giant scale): 2.5*log10(222.222) + 0.5 = 6.3670 mag
+    # - 10000 ppm (1% Jupiter): 2.5*log10(100) + 0.5 = 5.5000 mag
     @parameterized.named_parameters(
-        ("shallow_500ppm", 500.0, 8.25, 8.85),
-        ("toi2180_4500ppm", 4500.0, 5.85, 6.45),
-        ("deep_10000ppm", 10000.0, 5.0, 5.6),
+        ("shallow_500ppm", 500.0, 8.7526),
+        ("toi2180_4500ppm", 4500.0, 6.3670),
+        ("deep_10000ppm", 10000.0, 5.5000),
     )
-    def test_adaptive_blend_delta_mag(self, depth_ppm, expected_lo, expected_hi):
-        dm = gaia_dr4.adaptive_blend_delta_mag(depth_ppm, max_eb_depth=1.0, safety_margin_mag=0.5)
-        self.assertGreaterEqual(dm, expected_lo)
-        self.assertLessEqual(dm, expected_hi)
+    def test_adaptive_blend_delta_mag(self, depth_ppm, expected_dm):
+        dm = gaia_dr4.adaptive_blend_delta_mag(
+            depth_ppm, max_eb_depth=1.0, safety_margin_mag=0.5
+        )
+        self.assertAlmostEqual(dm, expected_dm, places=3)
 
     def test_unpack_gaia_corr_matrix_with_bit_index(self):
         errors = np.array([2.0, 3.0, 4.0, 5.0])
