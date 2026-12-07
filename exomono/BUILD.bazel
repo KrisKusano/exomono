@@ -1,0 +1,28 @@
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+
+package(default_visibility = ["//visibility:public"])
+
+py_library(
+    name = "init",
+    srcs = ["__init__.py"],
+)
+
+py_library(
+    name = "config",
+    srcs = ["config.py"],
+    deps = [
+        ":init",
+        "@pypi//absl_py",
+        "@pypi//pydantic",
+    ],
+)
+
+py_test(
+    name = "config_test",
+    size = "small",
+    srcs = ["config_test.py"],
+    deps = [
+        ":config",
+        "@pypi//absl_py",
+    ],
+)

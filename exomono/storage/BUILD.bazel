@@ -1,0 +1,49 @@
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+
+package(default_visibility = ["//visibility:public"])
+
+py_library(
+    name = "init",
+    srcs = ["__init__.py"],
+)
+
+py_library(
+    name = "db",
+    srcs = ["db.py"],
+    deps = [
+        ":init",
+        "@pypi//pydantic",
+    ],
+)
+
+py_library(
+    name = "cache_manager",
+    srcs = ["cache_manager.py"],
+    deps = [
+        ":db",
+        ":init",
+        "@pypi//absl_py",
+        "@pypi//pydantic",
+    ],
+)
+
+py_test(
+    name = "db_test",
+    size = "small",
+    srcs = ["db_test.py"],
+    deps = [
+        ":db",
+        "@pypi//absl_py",
+    ],
+)
+
+py_test(
+    name = "cache_manager_test",
+    size = "small",
+    srcs = ["cache_manager_test.py"],
+    deps = [
+        ":cache_manager",
+        ":db",
+        "@pypi//absl_py",
+    ],
+)
