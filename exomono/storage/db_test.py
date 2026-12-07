@@ -60,7 +60,7 @@ class ExoMonoDBTest(absltest.TestCase):
             run_id="run_001",
             tic_id=298663873,
             discovery_mode="mode_b_blind",
-            t0_btjd=1833.48,
+            t0_btjd=1830.7652,
             duration_hours=24.0,
             depth_ppm=4500.0,
             snr=28.5,

@@ -38,12 +38,20 @@ SCIX_API_TOKEN = flags.DEFINE_string(
 class DetrendConfig(BaseModel):
     """Parameters for long-duration-safe light-curve detrending."""
 
-    window_length_days: float = Field(
-        default=4.0,
-        gt=0.5,
+    max_duration_hours: float = Field(
+        default=36.0,
+        gt=1.0,
         description=(
-            "Biweight/spline window length in days. Kept wide (3.5-5.0 d) so "
-            "24-hour long-period transits like TOI-2180 b are not flattened."
+            "Maximum transit duration (hours) targeted in blind Mode B sweeps "
+            "(extend up to 72 h for evolved subgiants)."
+        ),
+    )
+    window_to_max_duration_ratio: float = Field(
+        default=3.0,
+        ge=2.5,
+        description=(
+            "Ratio W / T14_max per Hippke et al. (2019) wotan guidance "
+            "(default 3.0 -> W = 4.5 d for T14_max = 36 h)."
         ),
     )
     break_tolerance_days: float = Field(
@@ -56,14 +64,38 @@ class DetrendConfig(BaseModel):
         gt=1.0,
         description="Lower-tail sigma threshold masked before pass-2 detrending.",
     )
+    min_host_logg: float = Field(
+        default=3.5,
+        description=(
+            "Minimum host log g for blind Mode B (excludes RGB/red-clump "
+            "giants prone to granulation-driven false single events)."
+        ),
+    )
+
+    @property
+    def window_length_days(self) -> float:
+        """Consistent detrending window derived from W = ratio * T14_max."""
+        return (self.max_duration_hours / 24.0) * self.window_to_max_duration_ratio
 
 
 class MatchedFilterConfig(BaseModel):
     """Parameters for the multi-scale single-transit matched filter."""
 
     durations_hours: list[float] = Field(
-        default_factory=lambda: [1.5, 2.5, 4.0, 6.0, 9.0, 13.0, 18.0, 25.0, 34.0],
-        description="Log-spaced transit duration bank in hours.",
+        default_factory=lambda: [
+            1.5, 1.85, 2.3, 2.85, 3.55, 4.4, 5.5, 6.85,
+            8.5, 10.6, 13.2, 16.5, 20.6, 25.7, 32.0, 36.0,
+        ],
+        description=(
+            "Dense log-spaced duration bank (hours) with adjacent ratio "
+            "r <= 1.25 to keep worst-case box-filter SNR loss <= 5.5%."
+        ),
+    )
+    epoch_step_fraction: float = Field(
+        default=0.25,
+        gt=0.0,
+        le=0.5,
+        description="Maximum epoch step as a fraction of template duration (<= D/4).",
     )
     ingress_fractions: list[float] = Field(
         default_factory=lambda: [0.05, 0.15, 0.30],
@@ -72,12 +104,21 @@ class MatchedFilterConfig(BaseModel):
     min_snr_blind: float = Field(
         default=7.0,
         gt=0.0,
-        description="Minimum red-noise-calibrated SNR for blind Mode B scans.",
+        description=(
+            "Nominal blind Mode B SNR floor (to be empirically calibrated "
+            "against inverted/scrambled TESS light curves for FAR < 1e-3/star)."
+        ),
     )
     min_snr_targeted: float = Field(
         default=5.0,
         gt=0.0,
         description="Minimum SNR inside a Gaia DR4 Mode A predicted window.",
+    )
+    min_transit_prob_mode_a: float = Field(
+        default=0.005,
+        gt=0.0,
+        le=1.0,
+        description="Minimum posterior transit probability (0.5%) for Mode A ranking.",
     )
 
 
@@ -87,7 +128,7 @@ class VettingConfig(BaseModel):
     momentum_dump_buffer_hours: float = Field(
         default=2.0,
         ge=0.0,
-        description="Flag dips within this window of a TESS momentum dump.",
+        description="Flag dips within this window of a TESS momentum dump (Bit 6).",
     )
     sector_edge_buffer_days: float = Field(
         default=0.5,
@@ -99,15 +140,25 @@ class VettingConfig(BaseModel):
         gt=0.0,
         description="Difference-image centroid offset threshold (sigma) for FAIL.",
     )
-    max_planet_radius_rjup: float = Field(
-        default=2.2,
+    warn_planet_radius_rjup: float = Field(
+        default=1.5,
         gt=0.5,
-        description="Companion radius upper limit (R_Jup) before EB warning/fail.",
+        description="Cool-giant (P > 50 d) companion radius WARN threshold (R_Jup).",
+    )
+    max_planet_radius_rjup: float = Field(
+        default=2.0,
+        gt=0.5,
+        description="Cool-giant (P > 50 d) companion radius FAIL threshold (R_Jup).",
     )
     gaia_neighbor_search_arcsec: float = Field(
-        default=60.0,
+        default=150.0,
         gt=0.0,
-        description="Cone radius (arcsec) for Gaia DR4 blend budget calculation.",
+        description="Default Gaia DR4 blend-budget cone radius (2.5 arcmin = ~7 TESS px).",
+    )
+    gaia_neighbor_search_bright_arcsec: float = Field(
+        default=210.0,
+        gt=0.0,
+        description="Expanded Gaia DR4 cone radius (3.5 arcmin) for bright hosts (T < 8).",
     )
 
 
