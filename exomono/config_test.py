@@ -14,8 +14,19 @@ class ConfigTest(parameterized.TestCase):
         cfg = config.PipelineConfig()
         self.assertEqual(cfg.cache_max_gb, 50.0)
         self.assertEqual(cfg.db_path, Path("cache/exomono.db"))
-        self.assertGreaterEqual(cfg.detrend.window_length_days, 3.5)
-        self.assertGreater(cfg.matched_filter.min_snr_blind, cfg.matched_filter.min_snr_targeted)
+        # W = 3 * T14_max = 3 * 36 h = 4.5 days.
+        self.assertAlmostEqual(cfg.detrend.window_length_days, 4.5, places=6)
+        self.assertGreater(
+            cfg.matched_filter.min_snr_blind, cfg.matched_filter.min_snr_targeted
+        )
+        # Duration bank spacing ratio must stay <= 1.25.
+        durations = cfg.matched_filter.durations_hours
+        for prev_d, next_d in zip(durations, durations[1:]):
+            self.assertLessEqual(next_d / prev_d, 1.255)
+        self.assertGreaterEqual(cfg.vetting.gaia_neighbor_search_arcsec, 150.0)
+        self.assertLess(
+            cfg.vetting.warn_planet_radius_rjup, cfg.vetting.max_planet_radius_rjup
+        )
 
     def test_config_hash_ignores_runtime_paths(self):
         cfg_a = config.PipelineConfig(cache_dir=Path("cache_a"), cache_max_gb=10.0)
@@ -23,7 +34,7 @@ class ConfigTest(parameterized.TestCase):
         self.assertEqual(cfg_a.config_hash(), cfg_b.config_hash())
 
     @parameterized.named_parameters(
-        ("detrend_window_change", {"detrend": config.DetrendConfig(window_length_days=5.0)}),
+        ("detrend_duration_change", {"detrend": config.DetrendConfig(max_duration_hours=72.0)}),
         ("snr_threshold_change", {"matched_filter": config.MatchedFilterConfig(min_snr_blind=8.0)}),
         ("vetting_radius_change", {"vetting": config.VettingConfig(max_planet_radius_rjup=1.8)}),
     )
