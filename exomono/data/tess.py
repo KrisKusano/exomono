@@ -1,0 +1,325 @@
+"""NASA TESS light-curve, TPF/TESScut, sector-visibility, and quality-flag client.
+
+Always imports `lightkurve.utils.TessQualityFlags` rather than hardcoding
+bitmasks:
+- Bit 5 (value 16): Argabrightening
+- Bit 6 (value 32): Reaction Wheel Desaturation (momentum dump)
+- Bit 8 (value 128): Manual Exclude
+- Bit 12 (value 2048): Straylight
+- Bit 13 (value 4096): Scattered Light (SPOC)
+"""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+from typing import Sequence
+
+from absl import logging
+import lightkurve as lk
+from lightkurve.utils import TessQualityFlags
+import numpy as np
+import pandas as pd
+from pydantic import BaseModel, Field
+
+from exomono.storage.cache_manager import CacheTier, TieredCacheManager
+
+# Verified SPOC quality flag constants imported directly from lightkurve.
+FLAG_ARGABRIGHTENING = int(TessQualityFlags.Argabrightening)  # Bit 5 = 16
+FLAG_DESAT = int(TessQualityFlags.Desat)  # Bit 6 = 32 (momentum dump)
+FLAG_MANUAL_EXCLUDE = int(TessQualityFlags.ManualExclude)  # Bit 8 = 128
+FLAG_STRAYLIGHT = int(TessQualityFlags.Straylight)  # Bit 12 = 2048
+FLAG_DEFAULT_BITMASK = int(TessQualityFlags.DEFAULT_BITMASK)
+
+
+class TessSectorVisibility(BaseModel):
+    """TESS sector, camera, and CCD placement for a sky coordinate."""
+
+    sector: int
+    camera: int
+    ccd: int
+    col_pix: float
+    row_pix: float
+
+
+class TessLightCurveData(BaseModel):
+    """Standardized TESS light-curve arrays cached as Tier-1 Parquet."""
+
+    tic_id: int
+    sector: int
+    author: str
+    cadence_sec: float
+    time_btjd: list[float]
+    flux: list[float]
+    flux_err: list[float]
+    sap_flux: list[float] = Field(default_factory=list)
+    sap_bkg: list[float] = Field(default_factory=list)
+    quality: list[int] = Field(default_factory=list)
+    mom_centr1: list[float] = Field(default_factory=list)
+    mom_centr2: list[float] = Field(default_factory=list)
+    pos_corr1: list[float] = Field(default_factory=list)
+    pos_corr2: list[float] = Field(default_factory=list)
+
+    def to_dataframe(self) -> pd.DataFrame:
+        n = len(self.time_btjd)
+        data: dict[str, object] = {
+            "time_btjd": self.time_btjd,
+            "flux": self.flux,
+            "flux_err": self.flux_err,
+            "quality": self.quality if len(self.quality) == n else [0] * n,
+        }
+        for col in (
+            "sap_flux",
+            "sap_bkg",
+            "mom_centr1",
+            "mom_centr2",
+            "pos_corr1",
+            "pos_corr2",
+        ):
+            vals = getattr(self, col)
+            if len(vals) == n:
+                data[col] = vals
+        return pd.DataFrame(data)
+
+
+def extract_momentum_dump_times(
+    time_btjd: Sequence[float] | np.ndarray,
+    quality: Sequence[int] | np.ndarray,
+) -> np.ndarray:
+    """Return BTJD timestamps flagged with TessQualityFlags.Desat (Bit 6 = 32)."""
+    t = np.asarray(time_btjd, dtype=float)
+    q = np.asarray(quality, dtype=np.int64)
+    mask = (q & FLAG_DESAT) != 0
+    return t[mask]
+
+
+def extract_argabrightening_times(
+    time_btjd: Sequence[float] | np.ndarray,
+    quality: Sequence[int] | np.ndarray,
+) -> np.ndarray:
+    """Return BTJD timestamps flagged with TessQualityFlags.Argabrightening (Bit 5 = 16)."""
+    t = np.asarray(time_btjd, dtype=float)
+    q = np.asarray(quality, dtype=np.int64)
+    mask = (q & FLAG_ARGABRIGHTENING) != 0
+    return t[mask]
+
+
+def quality_good_mask(
+    quality: Sequence[int] | np.ndarray,
+    bitmask: int = FLAG_DEFAULT_BITMASK,
+) -> np.ndarray:
+    """Return boolean mask of cadences passing the given TESS quality bitmask."""
+    q = np.asarray(quality, dtype=np.int64)
+    return (q & bitmask) == 0
+
+
+def predict_tess_sectors(ra_deg: float, dec_deg: float) -> list[TessSectorVisibility]:
+    """Use `tess-point` to list all TESS sectors/cameras/CCDs covering (RA, Dec)."""
+    from tess_stars2px import tess_stars2px_function_entry
+
+    (
+        _out_id,
+        _out_ecl_lon,
+        _out_ecl_lat,
+        out_sec,
+        out_cam,
+        out_ccd,
+        out_col,
+        out_row,
+        _scinfo,
+    ) = tess_stars2px_function_entry(0, ra_deg, dec_deg)
+
+    vis: list[TessSectorVisibility] = []
+    for sec, cam, ccd, col, row in zip(out_sec, out_cam, out_ccd, out_col, out_row):
+        if int(sec) < 0:
+            continue
+        vis.append(
+            TessSectorVisibility(
+                sector=int(sec),
+                camera=int(cam),
+                ccd=int(ccd),
+                col_pix=float(col),
+                row_pix=float(row),
+            )
+        )
+    return sorted(vis, key=lambda v: v.sector)
+
+
+def _safe_float_column(lc: lk.LightCurve, name: str) -> list[float]:
+    if name not in lc.colnames:
+        return []
+    arr = np.asarray(lc[name].value, dtype=float)
+    return [float(x) if np.isfinite(x) else float("nan") for x in arr]
+
+
+class TessClient:
+    """Fetches and caches TESS light curves (Tier 1) and TPFs (Tier 2)."""
+
+    def __init__(self, cache: TieredCacheManager | None = None) -> None:
+        self._cache = cache
+
+    def fetch_lightcurves(
+        self,
+        tic_id: int,
+        authors: Sequence[str] = ("SPOC", "TESS-SPOC", "QLP", "TGLC"),
+        sectors: Sequence[int] | None = None,
+        use_cache: bool = True,
+    ) -> list[TessLightCurveData]:
+        """Search MAST for TESS light curves of `tic_id`, caching as Tier-1 Parquet."""
+        results: list[TessLightCurveData] = []
+        search = lk.search_lightcurve(
+            f"TIC {tic_id}",
+            mission="TESS",
+            sector=list(sectors) if sectors is not None else None,
+        )
+        if len(search) == 0:
+            logging.info("No TESS light curves found for TIC %d.", tic_id)
+            return results
+
+        allowed = {a.upper() for a in authors}
+        for idx in range(len(search)):
+            row = search[idx]
+            author = str(row.author[0]) if len(row.author) else "UNKNOWN"
+            if author.upper() not in allowed:
+                continue
+            mission_str = str(row.mission[0]) if len(row.mission) else ""
+            sector = _parse_sector_number(mission_str)
+            cadence_sec = float(row.exptime[0].value) if len(row.exptime) else 0.0
+            cache_key = f"tess_lc_tic{tic_id}_s{sector}_{author}_{int(cadence_sec)}s"
+
+            if use_cache and self._cache is not None:
+                cached = self._cache.get_path(cache_key)
+                if cached is not None:
+                    df = pd.read_parquet(cached)
+                    results.append(
+                        _dataframe_to_lc_data(df, tic_id, sector, author, cadence_sec)
+                    )
+                    continue
+
+            lc = row.download(quality_bitmask=0)
+            if lc is None:
+                continue
+            lc_data = _lightkurve_to_lc_data(lc, tic_id, sector, author, cadence_sec)
+            if self._cache is not None:
+                buf = io.BytesIO()
+                lc_data.to_dataframe().to_parquet(buf, index=False)
+                self._cache.put_bytes(
+                    cache_key,
+                    f"tess/tic_{tic_id}/s{sector:03d}_{author}_{int(cadence_sec)}s.parquet",
+                    buf.getvalue(),
+                    tier=CacheTier.TIER1_PINNED,
+                )
+            results.append(lc_data)
+        return results
+
+    def fetch_tpf_path(
+        self,
+        tic_id: int,
+        sector: int,
+        cutout_size: int = 11,
+        use_cache: bool = True,
+    ) -> Path | None:
+        """Download a SPOC TPF or TESScut FFI cutout into the Tier-2 LRU cache."""
+        cache_key = f"tess_tpf_tic{tic_id}_s{sector}_sz{cutout_size}"
+        if use_cache and self._cache is not None:
+            cached = self._cache.get_path(cache_key)
+            if cached is not None:
+                return cached
+
+        search = lk.search_targetpixelfile(
+            f"TIC {tic_id}", mission="TESS", sector=sector
+        )
+        tpf = None
+        if len(search) > 0:
+            tpf = search[0].download(quality_bitmask=0)
+        else:
+            cut_search = lk.search_tesscut(f"TIC {tic_id}", sector=sector)
+            if len(cut_search) > 0:
+                tpf = cut_search[0].download(cutout_size=cutout_size)
+
+        if tpf is None:
+            logging.info("No TPF or TESScut found for TIC %d sector %d.", tic_id, sector)
+            return None
+
+        if self._cache is not None:
+            buf = io.BytesIO()
+            tpf.to_fits().writeto(buf, overwrite=True)
+            return self._cache.put_bytes(
+                cache_key,
+                f"tpf/tic_{tic_id}_s{sector:03d}.fits",
+                buf.getvalue(),
+                tier=CacheTier.TIER2_LRU,
+            )
+        return None
+
+
+def _parse_sector_number(mission_str: str) -> int:
+    for token in mission_str.split():
+        if token.isdigit():
+            return int(token)
+    return -1
+
+
+def _lightkurve_to_lc_data(
+    lc: lk.LightCurve,
+    tic_id: int,
+    sector: int,
+    author: str,
+    cadence_sec: float,
+) -> TessLightCurveData:
+    time_arr = np.asarray(lc.time.value, dtype=float)
+    flux_arr = np.asarray(lc.flux.value, dtype=float)
+    err_arr = (
+        np.asarray(lc.flux_err.value, dtype=float)
+        if lc.flux_err is not None
+        else np.full_like(flux_arr, np.nan)
+    )
+    qual_arr = (
+        np.asarray(lc["quality"].value, dtype=np.int64)
+        if "quality" in lc.colnames
+        else np.zeros(len(time_arr), dtype=np.int64)
+    )
+    return TessLightCurveData(
+        tic_id=tic_id,
+        sector=sector,
+        author=author,
+        cadence_sec=cadence_sec,
+        time_btjd=[float(x) for x in time_arr],
+        flux=[float(x) if np.isfinite(x) else float("nan") for x in flux_arr],
+        flux_err=[float(x) if np.isfinite(x) else float("nan") for x in err_arr],
+        sap_flux=_safe_float_column(lc, "sap_flux"),
+        sap_bkg=_safe_float_column(lc, "sap_bkg"),
+        quality=[int(q) for q in qual_arr],
+        mom_centr1=_safe_float_column(lc, "mom_centr1"),
+        mom_centr2=_safe_float_column(lc, "mom_centr2"),
+        pos_corr1=_safe_float_column(lc, "pos_corr1"),
+        pos_corr2=_safe_float_column(lc, "pos_corr2"),
+    )
+
+
+def _dataframe_to_lc_data(
+    df: pd.DataFrame,
+    tic_id: int,
+    sector: int,
+    author: str,
+    cadence_sec: float,
+) -> TessLightCurveData:
+    def _col_float(name: str) -> list[float]:
+        return [float(x) for x in df[name].to_numpy()] if name in df.columns else []
+
+    return TessLightCurveData(
+        tic_id=tic_id,
+        sector=sector,
+        author=author,
+        cadence_sec=cadence_sec,
+        time_btjd=[float(x) for x in df["time_btjd"].to_numpy()],
+        flux=[float(x) for x in df["flux"].to_numpy()],
+        flux_err=[float(x) for x in df["flux_err"].to_numpy()],
+        sap_flux=_col_float("sap_flux"),
+        sap_bkg=_col_float("sap_bkg"),
+        quality=[int(x) for x in df["quality"].to_numpy()] if "quality" in df.columns else [],
+        mom_centr1=_col_float("mom_centr1"),
+        mom_centr2=_col_float("mom_centr2"),
+        pos_corr1=_col_float("pos_corr1"),
+        pos_corr2=_col_float("pos_corr2"),
+    )

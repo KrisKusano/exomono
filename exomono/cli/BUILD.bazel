@@ -1,0 +1,21 @@
+load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+
+package(default_visibility = ["//visibility:public"])
+
+py_library(
+    name = "init",
+    srcs = ["__init__.py"],
+)
+
+py_binary(
+    name = "init_cache",
+    srcs = ["init_cache.py"],
+    deps = [
+        ":init",
+        "//exomono:config",
+        "//exomono/data:gaia_dr4",
+        "//exomono/storage:cache_manager",
+        "//exomono/storage:db",
+        "@pypi//absl_py",
+    ],
+)

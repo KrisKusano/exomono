@@ -5,6 +5,11 @@ common --lockfile_mode=update
 # Show detailed errors on test failures
 test --test_output=errors
 
+# Pass Windows home env vars so astropy/lightkurve/matplotlib Path.home() works
+test --test_env=USERPROFILE
+test --test_env=HOMEDRIVE
+test --test_env=HOMEPATH
+
 # Exclude live network integration tests by default (`bazel test //...` is fast & offline)
 test --test_tag_filters=-integration
 

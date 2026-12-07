@@ -1,0 +1,104 @@
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+
+package(default_visibility = ["//visibility:public"])
+
+py_library(
+    name = "init",
+    srcs = ["__init__.py"],
+)
+
+py_library(
+    name = "gaia_dr4",
+    srcs = ["gaia_dr4.py"],
+    deps = [
+        ":init",
+        "//exomono/storage:cache_manager",
+        "@pypi//absl_py",
+        "@pypi//astropy",
+        "@pypi//httpx",
+        "@pypi//numpy",
+        "@pypi//pydantic",
+    ],
+)
+
+py_library(
+    name = "tess",
+    srcs = ["tess.py"],
+    deps = [
+        ":init",
+        "//exomono/storage:cache_manager",
+        "@pypi//absl_py",
+        "@pypi//lightkurve",
+        "@pypi//numpy",
+        "@pypi//pandas",
+        "@pypi//pyarrow",
+        "@pypi//pydantic",
+        "@pypi//tess_point",
+    ],
+)
+
+py_library(
+    name = "archives",
+    srcs = ["archives.py"],
+    deps = [
+        ":init",
+        "@pypi//absl_py",
+        "@pypi//httpx",
+        "@pypi//pydantic",
+    ],
+)
+
+py_test(
+    name = "gaia_dr4_test",
+    size = "small",
+    srcs = ["gaia_dr4_test.py"],
+    deps = [
+        ":gaia_dr4",
+        "//exomono/storage:cache_manager",
+        "//exomono/storage:db",
+        "@pypi//absl_py",
+        "@pypi//httpx",
+        "@pypi//numpy",
+    ],
+)
+
+py_test(
+    name = "tess_test",
+    size = "small",
+    srcs = ["tess_test.py"],
+    deps = [
+        ":tess",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)
+
+py_test(
+    name = "archives_test",
+    size = "small",
+    srcs = ["archives_test.py"],
+    deps = [
+        ":archives",
+        "@pypi//absl_py",
+        "@pypi//httpx",
+    ],
+)
+
+py_test(
+    name = "integration_test",
+    size = "large",
+    srcs = ["integration_test.py"],
+    tags = [
+        "external",
+        "integration",
+        "manual",
+    ],
+    deps = [
+        ":archives",
+        ":gaia_dr4",
+        ":tess",
+        "//exomono/storage:cache_manager",
+        "//exomono/storage:db",
+        "@pypi//absl_py",
+    ],
+)

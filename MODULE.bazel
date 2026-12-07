@@ -13,9 +13,19 @@ python.toolchain(
 use_repo(python, "python_3_12", "python_versions")
 
 pip = use_extension("@rules_python//python/extensions:pip.bzl", "pip")
+pip.whl_mods(
+    data_exclude_glob = ["**/tests/**"],
+    hub_name = "pypi_mods",
+    whl_name = "astroquery",
+)
+use_repo(pip, "pypi_mods")
+
 pip.parse(
     hub_name = "pypi",
     python_version = "3.12",
     requirements_lock = "//:requirements_lock.txt",
+    whl_modifications = {
+        "@pypi_mods//:astroquery.json": "astroquery",
+    },
 )
 use_repo(pip, "pypi")
