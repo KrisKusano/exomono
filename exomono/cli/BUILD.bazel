@@ -53,3 +53,20 @@ py_test(
         "@pypi//absl_py",
     ],
 )
+
+py_binary(
+    name = "scan_tess",
+    srcs = ["scan_tess.py"],
+    deps = [
+        ":init",
+        "//exomono:config",
+        "//exomono/data:tess",
+        "//exomono/detect:detrend",
+        "//exomono/detect:duotransit",
+        "//exomono/detect:matched_filter",
+        "//exomono/storage:cache_manager",
+        "//exomono/storage:db",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)
