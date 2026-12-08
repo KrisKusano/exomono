@@ -114,8 +114,16 @@ def match_duotransits(
                 p_k = delta_t / float(k)
                 n_inter = k - 1
                 n_covered = 0
+                match_tol = max(0.5 * mean_dur_days, 0.25)
                 for step_m in range(1, k):
                     t_inter = c1.t0_btjd + step_m * p_k
+                    # Do not mark an intermediate epoch as a quiet non-detection
+                    # if another detected transit already occurred at `t_inter`.
+                    has_detected_dip = any(
+                        abs(c.t0_btjd - t_inter) <= match_tol for c in sorted_cands
+                    )
+                    if has_detected_dip:
+                        continue
                     if _epoch_has_quiet_coverage(
                         obs_t, t_inter, mean_dur_days, min_coverage_fraction
                     ):

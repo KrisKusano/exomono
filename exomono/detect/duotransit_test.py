@@ -64,6 +64,24 @@ class DuotransitTest(absltest.TestCase):
         self.assertIn("depth mismatch", matches[0].eccentric_eb_reason)
         self.assertIn("duration ratio", matches[0].eccentric_eb_reason)
 
+    def test_three_transits_does_not_falsely_exclude_true_period(self):
+        """Regression test: a detected intermediate transit must not exclude P=100 d."""
+        c1 = _make_cand(1400.0, depth_ppm=4500.0, dur_hr=12.0)
+        c2 = _make_cand(1500.0, depth_ppm=4500.0, dur_hr=12.0)
+        c3 = _make_cand(1600.0, depth_ppm=4500.0, dur_hr=12.0)
+        obs_t = np.concatenate([
+            np.arange(1390.0, 1410.0, 0.02),
+            np.arange(1490.0, 1510.0, 0.02),
+            np.arange(1590.0, 1610.0, 0.02),
+        ])
+
+        matches = duotransit.match_duotransits([c1, c2, c3], obs_t, min_period_days=50.0)
+        # Find the (1400, 1600) pair and verify k=2 (P=100 d) is ALLOWED, not excluded.
+        pair_13 = [m for m in matches if m.t1_btjd == 1400.0 and m.t2_btjd == 1600.0]
+        self.assertLen(pair_13, 1)
+        allowed_k = [a.harmonic_k for a in pair_13[0].allowed_aliases]
+        self.assertIn(2, allowed_k)
+
 
 if __name__ == "__main__":
     absltest.main()

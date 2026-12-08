@@ -228,9 +228,19 @@ def detrend_fast_rotator(
     order = np.argsort(t)
     t, f = t[order], f[order]
 
-    med_raw = float(np.median(f)) if f.size else 1.0
+    if t.size == 0:
+        return DetrendResult(
+            time_btjd=t,
+            raw_flux=f,
+            trend=np.array([], dtype=float),
+            detrended_flux=np.array([], dtype=float),
+            dip_mask=np.array([], dtype=bool),
+            rms_mad_ppm=float("nan"),
+        )
+
+    med_raw = float(np.median(f))
     f_norm = f / med_raw if med_raw > 0.0 else f.copy()
-    t0 = float(t[0]) if t.size else 0.0
+    t0 = float(t[0])
     dt = t - t0
 
     if rotation_period_days is None:
@@ -255,7 +265,9 @@ def detrend_fast_rotator(
     coef1, *_ = np.linalg.lstsq(X, f_norm, rcond=None)
     trend1 = X @ coef1
     resid1 = f_norm / np.maximum(trend1, 1e-6) - 1.0
-    sigma1 = _mad_sigma(resid1) or 1e-4
+    sigma1 = _mad_sigma(resid1)
+    if not np.isfinite(sigma1) or sigma1 <= 0.0:
+        sigma1 = 1e-4
 
     flare_mask = resid1 > (5.0 * sigma1)
     dip_mask = _dilate_time_mask(

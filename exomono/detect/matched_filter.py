@@ -251,6 +251,9 @@ def scan_single_transits(
     raw_hits: list[SingleTransitCandidate] = []
     for dur_hr in cfg.durations_hours:
         for ing_frac in cfg.ingress_fractions:
+            # Always evaluate across the full sector so `z_med` and `beta_red`
+            # are calibrated on the full out-of-transit baseline rather than a
+            # narrow `search_window_btjd` that could be self-contaminated.
             grid, depths, depth_errs, syms, covs, n_pts = _eval_single_duration(
                 t,
                 f,
@@ -259,7 +262,7 @@ def scan_single_transits(
                 epoch_step_fraction=cfg.epoch_step_fraction,
                 min_in_transit_points=min_in_transit_points,
                 min_coverage_fraction=min_coverage_fraction,
-                window_btjd=search_window_btjd,
+                window_btjd=None,
             )
             valid = np.isfinite(depths) & np.isfinite(depth_errs) & (depth_errs > 0.0)
             if not np.any(valid):
@@ -268,14 +271,28 @@ def scan_single_transits(
             # Pont et al. (2006) red-noise calibration: standardize the whitened
             # matched-filter statistic z = d_hat / depth_err by its empirical
             # out-of-transit scatter beta(D) = max(1.0, 1.4826 * MAD(z)).
-            z_valid = depths[valid] / depth_errs[valid]
-            z_med = float(np.median(z_valid))
+            # When a targeted window is specified, prefer out-of-window baseline
+            # points for calibrating beta_red if enough exist.
+            if search_window_btjd is not None:
+                out_of_win = valid & (
+                    (grid < search_window_btjd[0]) | (grid > search_window_btjd[1])
+                )
+                cal_mask = out_of_win if int(np.sum(out_of_win)) >= 10 else valid
+            else:
+                cal_mask = valid
+
+            z_cal = depths[cal_mask] / depth_errs[cal_mask]
+            z_med = float(np.median(z_cal))
             beta_red = max(
                 1.0,
-                1.4826 * float(np.median(np.abs(z_valid - z_med))),
+                1.4826 * float(np.median(np.abs(z_cal - z_med))),
             )
 
             for idx in np.where(valid)[0]:
+                if search_window_btjd is not None and not (
+                    search_window_btjd[0] <= grid[idx] <= search_window_btjd[1]
+                ):
+                    continue
                 d_hat = float(depths[idx])
                 if d_hat <= 0.0:
                     continue

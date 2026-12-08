@@ -85,6 +85,7 @@ def main(argv: Sequence[str]) -> None:
             )
             star_cands: list[matched_filter.SingleTransitCandidate] = []
             obs_times: list[np.ndarray] = []
+            scanned_sectors: set[int] = set()
 
             for lc in lcs:
                 t = np.asarray(lc.time_btjd, dtype=float)
@@ -93,6 +94,7 @@ def main(argv: Sequence[str]) -> None:
                 good = tess.quality_good_mask(q) & np.isfinite(t) & np.isfinite(f)
                 if int(np.sum(good)) < 20:
                     continue
+                scanned_sectors.add(lc.sector)
                 det = detrend.detrend_lightcurve(t[good], f[good], cfg=cfg.detrend)
                 obs_times.append(det.time_btjd)
                 hits = matched_filter.scan_single_transits(
@@ -116,7 +118,7 @@ def main(argv: Sequence[str]) -> None:
             all_results.append(
                 {
                     "tic_id": tic_id,
-                    "sectors_scanned": sorted({lc.sector for lc in lcs}),
+                    "sectors_scanned": sorted(scanned_sectors),
                     "single_transits": [c.model_dump(mode="json") for c in star_cands],
                     "duotransits": [d.model_dump(mode="json") for d in duo_matches],
                 }
@@ -139,6 +141,14 @@ def main(argv: Sequence[str]) -> None:
                     f"- **Sector {c['sector']}** T0={c['t0_btjd']:.4f} BTJD, "
                     f"D={c['duration_hours']:.1f} h, depth={c['depth_ppm']:.0f} ppm, "
                     f"SNR_red={c['snr_red']:.1f}, sym={c['symmetry_score']:.2f}"
+                )
+            for d in entry["duotransits"]:
+                allowed_p = [f"{a['period_days']:.1f}d" for a in d["allowed_aliases"][:5]]
+                eb_flag = f" [EB RISK: {d['eccentric_eb_reason']}]" if d["eccentric_eb_risk"] else ""
+                print(
+                    f"- **Duotransit** dT={d['baseline_days']:.2f} d "
+                    f"(T1={d['t1_btjd']:.2f}, T2={d['t2_btjd']:.2f}), "
+                    f"allowed aliases={allowed_p}{eb_flag}"
                 )
 
 

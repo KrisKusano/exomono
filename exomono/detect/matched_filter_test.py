@@ -70,6 +70,28 @@ class MatchedFilterTest(parameterized.TestCase):
         self.assertGreaterEqual(thresh, 5.0)
         self.assertLess(thresh, 15.0)
 
+    def test_narrow_targeted_search_window_uses_out_of_window_baseline(self):
+        """Regression test: a narrow Mode A window must not self-contaminate beta_red."""
+        rng = np.random.default_rng(404)
+        t = np.arange(1816.0, 1843.0, 30.0 / 1440.0)
+        flux = 1.0 + rng.normal(0.0, 200e-6, size=t.size)
+        t0_true = 1830.7652
+        injected = matched_filter.inject_trapezoid_transit(
+            t, flux, t0_btjd=t0_true, duration_hours=24.0, depth_ppm=4500.0
+        )
+        # Narrow 2.5-day window centered right on the 24-hr transit.
+        hits = matched_filter.scan_single_transits(
+            t,
+            injected,
+            cfg=config.MatchedFilterConfig(
+                durations_hours=[20.6, 25.7], ingress_fractions=[0.15]
+            ),
+            search_window_btjd=(t0_true - 1.25, t0_true + 1.25),
+        )
+        self.assertNotEmpty(hits)
+        self.assertAlmostEqual(hits[0].t0_btjd, t0_true, delta=0.15)
+        self.assertGreater(hits[0].snr_red, 50.0)
+
 
 if __name__ == "__main__":
     absltest.main()
