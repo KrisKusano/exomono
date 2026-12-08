@@ -94,6 +94,7 @@ class ConjunctionWindow(BaseModel):
 
     label: Literal["CONJ_A", "CONJ_B", "INFERIOR_RESOLVED"]
     conjunction_ambiguous: bool
+    branch_transit_prob: float
     t_conj_btjd: float
     t_conj_err_days: float
     expected_duration_hours: float
@@ -178,7 +179,9 @@ def thiele_innes_to_campbell(
     Without (C, H), omega is returned in [0, pi) and Omega in [0, 2*pi),
     representing one of the two degenerate branches: (omega, Omega) and
     (omega + pi, Omega + pi). When (C, H) are supplied, the exact 3D branch
-    is resolved so omega spans [0, 2*pi).
+    is resolved so omega spans [0, 2*pi). Because disambiguation uses only the
+    sign of `C * sin(omega) + H * cos(omega)`, (C, H) may be in any consistent
+    positive linear or angular unit (e.g., AU in Gaia NSS or mas in tests).
     """
     A_arr = np.asarray(A, dtype=float)
     B_arr = np.asarray(B, dtype=float)
@@ -191,7 +194,8 @@ def thiele_innes_to_campbell(
     a0_sq = u + np.sqrt(disc)
     a0 = np.sqrt(np.maximum(a0_sq, 0.0))
 
-    cos_i = np.clip(np.where(a0_sq > 0.0, v / a0_sq, 0.0), -1.0, 1.0)
+    ratio = np.divide(v, a0_sq, out=np.zeros_like(v, dtype=float), where=a0_sq > 0.0)
+    cos_i = np.clip(ratio, -1.0, 1.0)
     inc_rad = np.arccos(cos_i)
 
     w_plus_O = np.arctan2(B_arr - F_arr, A_arr + G_arr)
@@ -273,7 +277,11 @@ def _transit_duration_hours(
     sin_omega_conj: np.ndarray,
     k: float,
 ) -> np.ndarray:
-    """Exact arcsin eccentric transit duration T14 in hours (Winn 2010)."""
+    """Eccentric transit duration T14 approximation in hours (Winn 2010, Eq. 16).
+
+    Exact for circular orbits (e = 0) and accurate to < 0.1% for eccentric
+    long-period orbits (P >= 50 d; Kipping 2010, MNRAS 407, 301).
+    """
     g = np.sqrt(1.0 - ecc**2) / (1.0 + ecc * sin_omega_conj)
     sin_i = np.maximum(np.sin(inc_rad), 1e-6)
     chord = np.sqrt(np.maximum(0.0, (1.0 + k) ** 2 - b_abs**2))
@@ -318,11 +326,30 @@ def predict_transit_windows(
     if np.all(cov == 0.0):
         draws = np.broadcast_to(means, (n_samples, 7)).copy()
     else:
+        # Reject unphysical (P <= 0, e < 0, e >= 1) draws rather than clipping
+        # mass onto e = 0.
         draws = rng.multivariate_normal(means, cov, size=n_samples)
+        valid = (draws[:, 4] > 0.0) & (draws[:, 5] >= 0.0) & (draws[:, 5] < 1.0)
+        if not np.all(valid):
+            kept = [draws[valid]]
+            total_kept = int(np.sum(valid))
+            for _ in range(5):
+                if total_kept >= n_samples:
+                    break
+                extra = rng.multivariate_normal(means, cov, size=n_samples)
+                ev = (extra[:, 4] > 0.0) & (extra[:, 5] >= 0.0) & (extra[:, 5] < 1.0)
+                kept.append(extra[ev])
+                total_kept += int(np.sum(ev))
+            if total_kept > 0:
+                draws = np.concatenate(kept, axis=0)[:n_samples]
+            else:
+                draws[:, 4] = np.maximum(draws[:, 4], 1.0)
+                draws[:, 5] = np.clip(draws[:, 5], 0.0, 0.99)
 
+    n_eff = int(draws.shape[0])
     A_s, B_s, F_s, G_s = draws[:, 0], draws[:, 1], draws[:, 2], draws[:, 3]
-    P_s = np.maximum(draws[:, 4], 1.0)
-    e_s = np.clip(draws[:, 5], 0.0, 0.99)
+    P_s = draws[:, 4]
+    e_s = draws[:, 5]
     Tp_tcb_s = draws[:, 6]
 
     resolved_branch = orbit.c_thiele_au is not None and orbit.h_thiele_au is not None
@@ -334,6 +361,19 @@ def predict_transit_windows(
         C=orbit.c_thiele_au if resolved_branch else None,
         H=orbit.h_thiele_au if resolved_branch else None,
     )
+
+    # For astrometry-only orbits, align every MC draw's (omega, Omega) vs
+    # (omega + pi, Omega + pi) branch to the nominal canonical omega_0 so draws
+    # near omega = 0 or pi do not swap CONJ_A <-> CONJ_B mid-ensemble.
+    if not resolved_branch:
+        _, _, omega_0, _ = thiele_innes_to_campbell(
+            orbit.a_thiele_mas,
+            orbit.b_thiele_mas,
+            orbit.f_thiele_mas,
+            orbit.g_thiele_mas,
+        )
+        flip_branch = np.cos(omega_s - float(omega_0)) < 0.0
+        omega_s = np.where(flip_branch, np.mod(omega_s + np.pi, 2.0 * np.pi), omega_s)
 
     # Convert reference T_p from Gaia TCB to TESS BTJD (linear offset valid over orbit).
     tp_btjd_ref = gaia_dr4.gaia_tcb_days_to_btjd(
@@ -373,20 +413,37 @@ def predict_transit_windows(
         )
         tr_mask = b_abs_s < (1.0 + k)
         n_tr = int(np.sum(tr_mask))
+        branch_prob = n_tr / float(n_eff)
         branch_transiting_counts.append(n_tr)
-        branch_probs.append(n_tr / float(n_samples))
+        branch_probs.append(branch_prob)
 
         # Condition timing & duration on transiting draws when well-sampled.
         low_draws = n_tr < 10
-        use_mask = tr_mask if not low_draws else np.ones(n_samples, dtype=bool)
+        use_mask = tr_mask if not low_draws else np.ones(n_eff, dtype=bool)
 
-        M_conj_s = true_anomaly_to_mean_anomaly(nu_conj_s[use_mask], e_s[use_mask])
-        t0_base_s = tp_btjd_s[use_mask] + (M_conj_s / (2.0 * np.pi)) * P_s[use_mask]
+        M_conj_raw = true_anomaly_to_mean_anomaly(nu_conj_s[use_mask], e_s[use_mask])
+        # Unwrap M continuously around the circular mean so conjunctions near
+        # periastron (M ~ 0 / 2*pi) do not split across the branch cut by P.
+        M_ref = float(
+            np.mod(
+                np.arctan2(np.mean(np.sin(M_conj_raw)), np.mean(np.cos(M_conj_raw))),
+                2.0 * np.pi,
+            )
+        )
+        dM = ((M_conj_raw - M_ref + np.pi) % (2.0 * np.pi)) - np.pi
+        M_unwrapped = M_ref + dM
+        t0_base_s = tp_btjd_s[use_mask] + (M_unwrapped / (2.0 * np.pi)) * P_s[use_mask]
+
+        # When low_draws is True, evaluate central-transit duration (b = 0)
+        # instead of clamping non-transiting draws to a grazing edge.
+        b_for_dur = (
+            np.zeros_like(b_abs_s[use_mask]) if low_draws else b_abs_s[use_mask]
+        )
         dur_hr_s = _transit_duration_hours(
             P_s[use_mask],
             a_rs_s[use_mask],
             inc_s[use_mask],
-            np.minimum(b_abs_s[use_mask], 1.0 + k - 1e-4) if low_draws else b_abs_s[use_mask],
+            b_for_dur,
             e_s[use_mask],
             sin_w_conj_s[use_mask],
             k,
@@ -410,6 +467,7 @@ def predict_transit_windows(
                 ConjunctionWindow(
                     label=label,
                     conjunction_ambiguous=not resolved_branch,
+                    branch_transit_prob=branch_prob,
                     t_conj_btjd=t_med,
                     t_conj_err_days=t_err,
                     expected_duration_hours=dur_med,
@@ -421,7 +479,7 @@ def predict_transit_windows(
             )
 
     p_tr_post = float(np.mean(branch_probs))
-    p_tr_err = float(math.sqrt(max(0.0, p_tr_post * (1.0 - p_tr_post) / n_samples)))
+    p_tr_err = float(math.sqrt(max(0.0, p_tr_post * (1.0 - p_tr_post) / n_eff)))
     inc_deg = np.degrees(inc_s)
     inc_med = float(np.median(inc_deg))
     inc_err = float(0.5 * (np.percentile(inc_deg, 84.13) - np.percentile(inc_deg, 15.87)))
@@ -445,7 +503,7 @@ def predict_transit_windows(
         inclination_deg_err=inc_err,
         transit_prob_posterior=p_tr_post,
         transit_prob_binomial_err=p_tr_err,
-        n_mc_samples=n_samples,
+        n_mc_samples=n_eff,
         n_transiting_draws=int(round(float(np.mean(branch_transiting_counts)))),
         windows=windows,
         priority_score=float(priority),

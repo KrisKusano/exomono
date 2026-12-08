@@ -1,4 +1,4 @@
-load("@rules_python//python:defs.bzl", "py_binary", "py_library")
+load("@rules_python//python:defs.bzl", "py_binary", "py_library", "py_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -20,8 +20,8 @@ py_binary(
     ],
 )
 
-py_binary(
-    name = "predict_gaia",
+py_library(
+    name = "predict_gaia_lib",
     srcs = ["predict_gaia.py"],
     deps = [
         ":init",
@@ -31,6 +31,25 @@ py_binary(
         "//exomono/detect:astrometry_predict",
         "//exomono/storage:cache_manager",
         "//exomono/storage:db",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+        "@pypi//pydantic",
+    ],
+)
+
+py_binary(
+    name = "predict_gaia",
+    srcs = ["predict_gaia.py"],
+    deps = [":predict_gaia_lib"],
+)
+
+py_test(
+    name = "predict_gaia_test",
+    size = "small",
+    srcs = ["predict_gaia_test.py"],
+    deps = [
+        ":predict_gaia_lib",
+        "//exomono/data:gaia_dr4",
         "@pypi//absl_py",
     ],
 )
