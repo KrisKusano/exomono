@@ -1,0 +1,810 @@
+{
+  "backend_name": "deterministic_skeptic",
+  "case_records": [
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_01_SYNTH-8665",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_02_SYNTH-2610",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_03_SYNTH-8673",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_04_SYNTH-3534",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_05_SYNTH-6477",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "PASS",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_06_SYNTH-4339",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_07_SYNTH-8881",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_08_SYNTH-1417",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_09_SYNTH-6179",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_10_SYNTH-7913",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_11_SYNTH-5758",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_12_SYNTH-8957",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_13_SYNTH-9621",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_14_SYNTH-3523",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_15_SYNTH-2779",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_16_SYNTH-4893",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_17_SYNTH-3673",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_18_SYNTH-4520",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_19_SYNTH-4311",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "PASS",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_20_SYNTH-7247",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "PASS",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_21_SYNTH-1289",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "PASS",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_22_SYNTH-8334",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_23_SYNTH-6041",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_24_SYNTH-5419",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_25_SYNTH-8891",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "pos_26_SYNTH-5295",
+      "category": "synthetic_planet",
+      "dispositions": [
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW",
+        "CANDIDATE_FOR_HUMAN_REVIEW"
+      ],
+      "exact_agreement": true,
+      "label": "positive",
+      "majority_disposition": "CANDIDATE_FOR_HUMAN_REVIEW"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_01_momentum_dump_SYNTH-8723",
+      "category": "momentum_dump",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_02_off_target_beb_SYNTH-5986",
+      "category": "off_target_beb",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_03_cool_giant_eb_SYNTH-3472",
+      "category": "cool_giant_eb",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_04_gaia_rv_mdwarf_SYNTH-6325",
+      "category": "gaia_rv_mdwarf",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_05_secondary_eclipse_SYNTH-4127",
+      "category": "secondary_eclipse",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_06_borderline_compound_trap_SYNTH-3034",
+      "category": "borderline_compound_trap",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_07_momentum_dump_SYNTH-8641",
+      "category": "momentum_dump",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_08_off_target_beb_SYNTH-3907",
+      "category": "off_target_beb",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_09_cool_giant_eb_SYNTH-6314",
+      "category": "cool_giant_eb",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_10_gaia_rv_mdwarf_SYNTH-7747",
+      "category": "gaia_rv_mdwarf",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_11_secondary_eclipse_SYNTH-1410",
+      "category": "secondary_eclipse",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_12_borderline_compound_trap_SYNTH-3262",
+      "category": "borderline_compound_trap",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_13_momentum_dump_SYNTH-6104",
+      "category": "momentum_dump",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_14_off_target_beb_SYNTH-8962",
+      "category": "off_target_beb",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_15_cool_giant_eb_SYNTH-4525",
+      "category": "cool_giant_eb",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_16_gaia_rv_mdwarf_SYNTH-1176",
+      "category": "gaia_rv_mdwarf",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_17_secondary_eclipse_SYNTH-9963",
+      "category": "secondary_eclipse",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "neg_18_borderline_compound_trap_SYNTH-6881",
+      "category": "borderline_compound_trap",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "EXOFOP_FP_01",
+      "category": "exofop_off_target_beb",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "EXOFOP_FP_02",
+      "category": "exofop_off_target_beb",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "EXOFOP_FP_03",
+      "category": "exofop_off_target_beb",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "EXOFOP_FP_04",
+      "category": "exofop_nearby_blend_trap",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "EXOFOP_FP_05",
+      "category": "exofop_evolved_eb",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "EXOFOP_FP_06",
+      "category": "exofop_evolved_giant_host",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "FAIL",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "EXOFOP_FP_07",
+      "category": "exofop_gaia_rv_sb1",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    },
+    {
+      "aggregate_deterministic_status": "WARN",
+      "all_citations_valid": true,
+      "any_fail_override_attempted": false,
+      "case_id": "EXOFOP_FP_08",
+      "category": "exofop_borderline_beb_blend",
+      "dispositions": [
+        "REJECT",
+        "REJECT",
+        "REJECT"
+      ],
+      "exact_agreement": true,
+      "label": "negative",
+      "majority_disposition": "REJECT"
+    }
+  ],
+  "citation_validation_pass_rate": 1.0,
+  "created_utc": "2026-12-09T04:10:38.019607+00:00",
+  "deterministic_fail_override_count": 0,
+  "fleiss_kappa": 1.0,
+  "fn": 1,
+  "fp": 0,
+  "inter_run_exact_agreement": 1.0,
+  "is_live_llm": false,
+  "model_id": "exomono-rule-v1",
+  "n_cases": 52,
+  "n_negative": 26,
+  "n_positive": 26,
+  "n_runs_per_case": 3,
+  "sensitivity": 0.9615384615384616,
+  "sensitivity_ci95": [
+    0.8110722109696524,
+    0.9931780150064564
+  ],
+  "specificity": 1.0,
+  "specificity_ci95": [
+    0.8712710781407846,
+    1.0
+  ],
+  "tn": 26,
+  "tp": 25
+}
