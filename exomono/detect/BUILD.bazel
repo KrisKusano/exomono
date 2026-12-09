@@ -18,6 +18,39 @@ py_library(
     ],
 )
 
+py_library(
+    name = "detrend",
+    srcs = ["detrend.py"],
+    deps = [
+        ":init",
+        "//exomono:config",
+        "@pypi//numpy",
+        "@pypi//scipy",
+    ],
+)
+
+py_library(
+    name = "matched_filter",
+    srcs = ["matched_filter.py"],
+    deps = [
+        ":init",
+        "//exomono:config",
+        "@pypi//numpy",
+        "@pypi//pydantic",
+    ],
+)
+
+py_library(
+    name = "duotransit",
+    srcs = ["duotransit.py"],
+    deps = [
+        ":init",
+        ":matched_filter",
+        "@pypi//numpy",
+        "@pypi//pydantic",
+    ],
+)
+
 py_test(
     name = "astrometry_predict_test",
     size = "medium",
@@ -25,6 +58,65 @@ py_test(
     deps = [
         ":astrometry_predict",
         "//exomono/data:gaia_dr4",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)
+
+py_test(
+    name = "detrend_test",
+    size = "small",
+    srcs = ["detrend_test.py"],
+    deps = [
+        ":detrend",
+        ":matched_filter",
+        "//exomono:config",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)
+
+py_test(
+    name = "matched_filter_test",
+    size = "medium",
+    srcs = ["matched_filter_test.py"],
+    deps = [
+        ":detrend",
+        ":matched_filter",
+        "//exomono:config",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)
+
+py_test(
+    name = "duotransit_test",
+    size = "small",
+    srcs = ["duotransit_test.py"],
+    deps = [
+        ":duotransit",
+        ":matched_filter",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)
+
+py_test(
+    name = "integration_test",
+    size = "large",
+    srcs = ["integration_test.py"],
+    tags = [
+        "external",
+        "integration",
+        "manual",
+    ],
+    deps = [
+        ":detrend",
+        ":matched_filter",
+        "//exomono:config",
+        "//exomono/data:tess",
+        "//exomono/storage:cache_manager",
+        "//exomono/storage:db",
         "@pypi//absl_py",
         "@pypi//numpy",
     ],
