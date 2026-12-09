@@ -91,17 +91,52 @@ class ProtocolTest(absltest.TestCase):
 
     def test_extract_numeric_tokens_ignores_identifiers_dates_and_bullets(self):
         prose = (
-            "1) Review DR4 SB2 T0=1978.12 on 2026-12-09: offset=-0.25 sigma, "
-            "depth=4200ppm, FPP=1.5e-3 (band 16-84%)."
+            "1) Review DR4 SB2 T0=1978.12 on 2026-12-09 for SYNTH-8665 and metrics.fpp_indicative.fpp_p50:\n"
+            "(2) offset=\"-0.25\" sigma, depth=4200ppm, FPP=1.5e-3 (band 16-84%)."
         )
         nums = extract_numeric_tokens(prose)
         self.assertIn(1978.12, nums)
         self.assertIn(-0.25, nums)
         self.assertIn(4200.0, nums)
         self.assertIn(1.5e-3, nums)
+        self.assertNotIn(1.0, nums)
+        self.assertNotIn(2.0, nums)
         self.assertNotIn(4.0, nums)
         self.assertNotIn(2026.0, nums)
+        self.assertNotIn(8665.0, nums)
+        self.assertNotIn(50.0, nums)
         self.assertNotIn(-84.0, nums)
+
+    def test_ungrounded_scanner_catches_tricky_hyphen_dot_paren_and_quoted_signs(self):
+        self.assertEqual(extract_numeric_tokens("foo-99.9 bar"), [99.9])
+        self.assertEqual(extract_numeric_tokens("check.99.9"), [99.9])
+        self.assertEqual(extract_numeric_tokens("there were (12) candidates"), [12.0])
+        self.assertEqual(extract_numeric_tokens("(count 12) is high"), [12.0])
+        self.assertEqual(extract_numeric_tokens('offset="-0.25" sigma'), [-0.25])
+
+        pkt = self._sample_packet()
+        for bad_prose in (
+            "Suspicious foo-99.9 bar artifact.",
+            "Metric check.99.9 anomaly.",
+            "there were (12) candidates",
+            "(count 12) is high",
+            'offset="-0.25" sigma',
+        ):
+            verdict = AgentVerdict(
+                candidate_id="cand_proto",
+                disposition="HOLD_NEED_DATA",
+                summary=bad_prose,
+                key_risks=["fpp_indicative WARN reviewed."],
+                citations=[
+                    NumericCitation(
+                        field_id="metrics.fpp_indicative.fpp_p50",
+                        cited_value=0.008,
+                    )
+                ],
+            )
+            gated = validate_and_gate_verdict(pkt, verdict)
+            self.assertFalse(gated.citation_validation_passed, f"Missed: {bad_prose}")
+            self.assertIn("Ungrounded quantitative number", "\n".join(gated.validation_errors))
 
 
 if __name__ == "__main__":

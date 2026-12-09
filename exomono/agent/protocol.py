@@ -179,10 +179,16 @@ def _values_match(
 
 
 _ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
-_IDENT_TOKEN_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_.\-]*\b")
-_ENUM_PREFIX_RE = re.compile(r"(?:^|\s)\(?(\d{1,2})\)(?=\s)|(?:^|\n)\s*\d{1,2}[.)]\s+")
+_FIELD_PATH_RE = re.compile(
+    r"\b(?:metrics|thresholds|host_summary|chromaticity_summary)(?:\.[A-Za-z_][A-Za-z0-9_]*)+\b"
+)
+_KNOWN_ID_RE = re.compile(
+    r"\b(?:SYNTH|BLIND|TOI|TIC|EXOFOP)(?:-[A-Za-z0-9]+)+\b"
+)
+_ENUM_PREFIX_RE = re.compile(r"(?:^|\n)\s*(?:\(\d{1,2}\)|\d{1,2}[.)])(?=\s)")
+_IDENT_WORD_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
 _NUM_TOKEN_RE = re.compile(
-    r"(?:(?<=^)|(?<=[\s=(\[,<>:]))[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?|(?<![A-Za-z0-9_.])\d+(?:\.\d+)?(?:[eE][-+]?\d+)?"
+    r"(?<![0-9A-Za-z_.])[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?|(?<![0-9A-Za-z_])(?<!\d\.)\d+(?:\.\d+)?(?:[eE][-+]?\d+)?"
 )
 
 
@@ -190,8 +196,11 @@ def extract_numeric_tokens(text: str) -> list[float]:
     """Extract quantitative numeric tokens from prose, ignoring identifiers, dates & list bullets."""
     cleaned = _ISO_DATE_RE.sub(" ", text)
     cleaned = _ENUM_PREFIX_RE.sub(" ", cleaned)
-    # Remove alphanumeric identifiers like DR4, SB2, T0, T14, SYNTH-1234, fpp_p50
-    cleaned = _IDENT_TOKEN_RE.sub(" ", cleaned)
+    cleaned = _FIELD_PATH_RE.sub(" ", cleaned)
+    cleaned = _KNOWN_ID_RE.sub(" ", cleaned)
+    # Replace alphanumeric identifiers (DR4, T0, T14, fpp_p50, offset) with 'X'
+    # so letter-hyphen/dot boundaries (e.g. foo-99.9, check.99.9) remain intact.
+    cleaned = _IDENT_WORD_RE.sub("X", cleaned)
     vals: list[float] = []
     for match in _NUM_TOKEN_RE.finditer(cleaned):
         raw = match.group(0)

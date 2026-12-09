@@ -1,6 +1,6 @@
 # ExoMono Adversarial Skeptic Benchmark Report
 
-- **Timestamp (UTC):** 2026-12-09T04:10:38.019607+00:00
+- **Timestamp (UTC):** 2026-12-09T04:16:12.210599+00:00
 - **Backend:** `deterministic_skeptic` (`model_id=exomono-rule-v1`, `is_live_llm=False`)
 - **Dataset:** 52 unmemorized cases (26 positive, 26 negative) x 3 runs/case
 

@@ -164,6 +164,11 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 "duration_hours": {"type": "number"},
                 "depth_ppm": {"type": "number"},
                 "sector": {"type": "integer", "default": 0},
+                "ra_deg": {"type": "number", "default": 0.0},
+                "dec_deg": {"type": "number", "default": 0.0},
+                "host_radius_rsun": {"type": "number", "default": 1.0},
+                "host_mass_msun": {"type": "number", "default": 1.0},
+                "host_logg": {"type": "number", "default": 4.4},
                 "offline": {"type": "boolean", "default": True},
                 "allow_evolved": {"type": "boolean", "default": False},
             },
@@ -210,6 +215,7 @@ TOOL_SPECS: dict[str, dict[str, Any]] = {
                 "period_p84_days": {"type": "number", "default": 500.0},
                 "output_dir": {"type": "string", "default": "artifacts/preregistrations"},
                 "cache_dir": {"type": "string", "default": "cache"},
+                "export_zenodo": {"type": "boolean", "default": True},
             },
         },
         "handler": _tool_preregister_candidate,
@@ -241,11 +247,25 @@ def handle_jsonrpc_message(
 
     req_id = req.get("id")
     method = req.get("method")
-    params = req.get("params") or {}
+    raw_params = req.get("params")
 
     # JSON-RPC 2.0 notification (`id` missing or None) -> MUST produce zero stdout response
     if req_id is None:
         return None
+
+    if raw_params is None:
+        params: dict[str, Any] = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32602,
+                "message": "Invalid params: expected JSON object or null.",
+            },
+        }
 
     if method == "initialize":
         return {
@@ -274,7 +294,20 @@ def handle_jsonrpc_message(
 
     if method == "tools/call":
         tool_name = params.get("name")
-        arguments = params.get("arguments") or {}
+        raw_args = params.get("arguments")
+        if raw_args is None:
+            arguments: dict[str, Any] = {}
+        elif isinstance(raw_args, dict):
+            arguments = raw_args
+        else:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32602,
+                    "message": "Invalid params: 'arguments' must be a JSON object or null.",
+                },
+            }
         if tool_name not in registry:
             return {
                 "jsonrpc": "2.0",

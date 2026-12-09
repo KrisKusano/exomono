@@ -125,6 +125,42 @@ class SkepticTest(absltest.TestCase):
         self.assertTrue(verdict.deterministic_fail_locked)
         self.assertFalse(verdict.citation_validation_passed)
 
+    def test_http_llm_skeptic_backend_anthropic_and_gemini_paths(self):
+        pkt = self._clean_packet()
+        valid_reply = {
+            "candidate_id": "cand_sk_1",
+            "reviewer_role": "skeptic",
+            "disposition": "CANDIDATE_FOR_HUMAN_REVIEW",
+            "summary": "Clean centroid 0.4 sigma with fpp_indicative FPP=0.005.",
+            "key_risks": ["fpp_indicative WARN requires RV follow-up."],
+            "citations": [
+                {"field_id": "metrics.difference_image_centroid.centroid_offset_sigma", "cited_value": 0.4},
+                {"field_id": "metrics.fpp_indicative.fpp_p50", "cited_value": 0.005},
+            ],
+        }
+        rubric = load_skeptic_rubric()
+
+        def anthropic_handler(request: httpx.Request) -> httpx.Response:
+            self.assertEqual(request.headers["x-api-key"], "ant-key")
+            return httpx.Response(200, json={"content": [{"text": json.dumps(valid_reply)}]})
+
+        with httpx.Client(transport=httpx.MockTransport(anthropic_handler)) as client:
+            v_ant = HttpLlmSkepticBackend("anthropic", api_key="ant-key", http_client=client).evaluate(pkt, rubric)
+        self.assertTrue(v_ant.citation_validation_passed, v_ant.validation_errors)
+        self.assertEqual(v_ant.disposition, "CANDIDATE_FOR_HUMAN_REVIEW")
+
+        def gemini_handler(request: httpx.Request) -> httpx.Response:
+            self.assertIn("key=gem-key", str(request.url))
+            return httpx.Response(
+                200,
+                json={"candidates": [{"content": {"parts": [{"text": json.dumps(valid_reply)}]}}]},
+            )
+
+        with httpx.Client(transport=httpx.MockTransport(gemini_handler)) as client:
+            v_gem = HttpLlmSkepticBackend("gemini", api_key="gem-key", http_client=client).evaluate(pkt, rubric)
+        self.assertTrue(v_gem.citation_validation_passed, v_gem.validation_errors)
+        self.assertEqual(v_gem.disposition, "CANDIDATE_FOR_HUMAN_REVIEW")
+
 
 if __name__ == "__main__":
     absltest.main()

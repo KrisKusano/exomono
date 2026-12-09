@@ -80,7 +80,7 @@ class McpServerTest(absltest.TestCase):
         self.assertEqual(verdict["disposition"], "CANDIDATE_FOR_HUMAN_REVIEW")
         self.assertTrue(verdict["citation_validation_passed"])
 
-    def test_unknown_method_and_parse_error(self):
+    def test_unknown_method_parse_error_and_invalid_param_types(self):
         err_parse = handle_jsonrpc_message("{bad json")
         self.assertIsNotNone(err_parse)
         self.assertEqual(err_parse["error"]["code"], -32700)  # type: ignore[index]
@@ -88,6 +88,21 @@ class McpServerTest(absltest.TestCase):
         err_meth = handle_jsonrpc_message(json.dumps({"jsonrpc": "2.0", "id": 9, "method": "foo/bar"}))
         self.assertIsNotNone(err_meth)
         self.assertEqual(err_meth["error"]["code"], -32601)  # type: ignore[index]
+
+        # Non-dict params & non-dict arguments must return -32602 cleanly without crashing
+        for bad_req in (
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": ["bad"]},
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": "bad"},
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {"name": "run_skeptic_audit", "arguments": ["bad"]},
+            },
+        ):
+            resp = handle_jsonrpc_message(json.dumps(bad_req))
+            self.assertIsNotNone(resp)
+            self.assertEqual(resp["error"]["code"], -32602)  # type: ignore[index]
 
 
 if __name__ == "__main__":
