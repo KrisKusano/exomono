@@ -113,6 +113,9 @@ class VetCandidateTest(absltest.TestCase):
         )
         host_chk = next(r for r in results_warn if r.name == "host_classification")
         self.assertEqual(host_chk.status, "WARN")
+        morph_chk = next(r for r in results_warn if r.name == "transit_fit_morphology")
+        self.assertEqual(morph_chk.status, "WARN")
+        self.assertIsNone(morph_chk.metrics["chi2_reduced"])
 
 
 if __name__ == "__main__":

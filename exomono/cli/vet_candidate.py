@@ -12,7 +12,7 @@ from absl import logging
 import numpy as np
 
 from exomono import config
-from exomono.constants import RHO_SUN_CGS
+from exomono.constants import R_JUP_M, R_SUN_M, RHO_SUN_CGS
 from exomono.data.archives import ArchiveClient
 from exomono.data.gaia_dr4 import (
     GaiaDR4Client,
@@ -20,6 +20,7 @@ from exomono.data.gaia_dr4 import (
     GaiaEpochPhotometry,
     GaiaEpochRV,
     GaiaNeighbor,
+    adaptive_blend_delta_mag,
 )
 from exomono.storage import cache_manager
 from exomono.storage import db
@@ -229,8 +230,9 @@ def run_vetting_gauntlet(
     cfg = cfg or config.PipelineConfig()
     vet_cfg = cfg.vetting
 
-    if time_btjd is None or flux is None:
-        # Construct minimal local light curve grid if caller didn't supply photometry
+    has_photometry = time_btjd is not None and flux is not None
+    if not has_photometry:
+        # Construct minimal local cadence grid for quality/period-window checks when photometry is absent.
         t_arr = np.arange(t0_btjd - 5.0, t0_btjd + 5.0, 0.5 / 24.0)
         f_arr = np.ones_like(t_arr)
         fe_arr = np.full_like(t_arr, 5e-4)
@@ -312,26 +314,56 @@ def run_vetting_gauntlet(
         centroid_sigma = float(cs) if cs is not None else None
 
     # --- Phase 3b: Physics, Gaia Vet, FPP, Novelty ---
-    r_morph = physics.fit_transit_morphology(
-        time_btjd=t_arr,
-        flux=f_arr,
-        flux_err=fe_arr,
-        t0_init=t0_btjd,
-        duration_init_hr=duration_hours,
-        depth_init_ppm=depth_ppm,
-        host_radius_rsun=host_radius_rsun,
-        host_radius_err_rsun=host_radius_err_rsun,
-        dilution_factor=dilution_factor,
-        is_monotransit=True,
-        cfg=vet_cfg,
-    )
-    results.append(r_morph)
-
-    k_fit = float(r_morph.metrics.get("k_ratio") or math.sqrt(max(depth_ppm * 1e-6, 1e-6)))
-    b_fit = float(r_morph.metrics.get("impact_parameter_b") or 0.2)
-    t14_fit = float(r_morph.metrics.get("duration_hours") or duration_hours)
-    rp_fit = float(r_morph.metrics.get("rp_rjup") or 1.0)
-    v_shaped = bool(r_morph.metrics.get("v_shaped", False))
+    if has_photometry:
+        r_morph = physics.fit_transit_morphology(
+            time_btjd=t_arr,
+            flux=f_arr,
+            flux_err=fe_arr,
+            t0_init=t0_btjd,
+            duration_init_hr=duration_hours,
+            depth_init_ppm=depth_ppm,
+            host_radius_rsun=host_radius_rsun,
+            host_radius_err_rsun=host_radius_err_rsun,
+            dilution_factor=dilution_factor,
+            is_monotransit=True,
+            cfg=vet_cfg,
+        )
+        results.append(r_morph)
+        k_fit = float(r_morph.metrics.get("k_ratio") or math.sqrt(max(depth_ppm * 1e-6 * dilution_factor, 1e-6)))
+        b_fit = float(r_morph.metrics.get("impact_parameter_b") or 0.2)
+        t14_fit = float(r_morph.metrics.get("duration_hours") or duration_hours)
+        rp_fit = float(r_morph.metrics.get("rp_rjup") or 1.0)
+        v_shaped = bool(r_morph.metrics.get("v_shaped", False))
+    else:
+        k_fit = math.sqrt(max(depth_ppm * 1e-6 * dilution_factor, 1e-6))
+        b_fit = 0.2
+        t14_fit = float(duration_hours)
+        rp_fit = float(k_fit * host_radius_rsun * (R_SUN_M / R_JUP_M))
+        rp_err_est = float(rp_fit * (max(host_radius_err_rsun, 0.0) / max(host_radius_rsun, 1e-6)))
+        v_shaped = False
+        r_morph = CheckResult(
+            name="transit_fit_morphology",
+            status="WARN",
+            score=0.5,
+            metrics={
+                "t0_btjd": float(t0_btjd),
+                "duration_hours": t14_fit,
+                "depth_ppm": float(depth_ppm),
+                "k_ratio": k_fit,
+                "impact_parameter_b": b_fit,
+                "rp_rjup": rp_fit,
+                "rp_err_rjup": rp_err_est,
+                "dilution_factor": float(dilution_factor),
+                "v_shaped": False,
+                "asymmetry_sigma": 0.0,
+                "chi2_reduced": None,
+            },
+            explanation=(
+                "Photometry array not supplied; skipped Mandel-Agol fit and estimated "
+                f"Rp={rp_fit:.2f} R_J analytically from depth_ppm={depth_ppm:.0f}."
+            ),
+        )
+        results.append(r_morph)
 
     period_post, r_period = physics.compute_period_posterior(
         t14_hours=t14_fit,
@@ -525,6 +557,7 @@ def main(argv: Sequence[str]) -> None:
                             dec_deg=_DEC_DEG.value,
                             radius_arcsec=cone,
                             target_gmag=_TMAG.value,
+                            max_delta_mag=adaptive_blend_delta_mag(depth_ppm),
                         )
                         if _GAIA_SOURCE_ID.value is not None:
                             epoch_rv = g_client.fetch_epoch_product(  # type: ignore[assignment]

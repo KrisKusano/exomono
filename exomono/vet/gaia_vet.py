@@ -225,9 +225,67 @@ def _photocentre_al_unit_a0(
     a_t, b_t, f_t, g_t, _, _ = campbell_to_thiele_innes(
         1.0, inc_rad, omega_star_rad, big_omega_rad
     )
-    d_ra = float(a_t) * x_ell + float(f_t) * y_ell
-    d_dec = float(b_t) * x_ell + float(g_t) * y_ell
+    # Halbwachs et al. (2023) / Gaia convention:
+    # (A, F) project onto North (Delta_delta); (B, G) project onto East (Delta_alpha*).
+    d_dec = float(a_t) * x_ell + float(f_t) * y_ell
+    d_ra = float(b_t) * x_ell + float(g_t) * y_ell
     return d_ra * np.sin(scan_psi_rad) + d_dec * np.cos(scan_psi_rad)
+
+
+def _prepare_five_param_astrometry(
+    epoch_astro: GaiaEpochAstrometry,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Filter finite Gaia epoch astrometry and build orthonormal 5-param null basis `Q`."""
+    n_raw = len(epoch_astro.al_pos_mas)
+    if n_raw < 6:
+        return None
+    t_btjd = np.asarray(epoch_astro.t_btjd, dtype=float)
+    t_jy = np.asarray(epoch_astro.t_jyear, dtype=float)
+    psi = np.asarray(epoch_astro.scan_angle_psi_rad, dtype=float)
+    al_pos = np.asarray(epoch_astro.al_pos_mas, dtype=float)
+    al_err = np.asarray(epoch_astro.al_err_mas, dtype=float)
+    plx_f = (
+        np.asarray(epoch_astro.parallax_factor_al, dtype=float)
+        if len(epoch_astro.parallax_factor_al) == n_raw
+        else np.zeros_like(t_btjd)
+    )
+    ok = (
+        np.isfinite(t_btjd)
+        & np.isfinite(t_jy)
+        & np.isfinite(psi)
+        & np.isfinite(al_pos)
+        & np.isfinite(al_err)
+        & (al_err > 0.0)
+    )
+    t_btjd, t_jy, psi, al_pos, al_err, plx_f = (
+        t_btjd[ok],
+        t_jy[ok],
+        psi[ok],
+        al_pos[ok],
+        al_err[ok],
+        plx_f[ok],
+    )
+    if t_btjd.size < 6:
+        return None
+
+    dt_yr = t_jy - float(np.median(t_jy))
+    # 5-parameter astrometric null design matrix: [dRA*, dDec, dpmRA, dpmDec, dPlx]
+    x5 = np.column_stack(
+        [
+            np.sin(psi),
+            np.cos(psi),
+            dt_yr * np.sin(psi),
+            dt_yr * np.cos(psi),
+            plx_f,
+        ]
+    )
+    w5 = x5 / al_err[:, None]
+    u, s, _ = np.linalg.svd(w5, full_matrices=False)
+    rank_tol = 1e-10 * float(s[0]) if s.size > 0 else 0.0
+    q5 = u[:, s > rank_tol]
+    wy = al_pos / al_err
+    resid5 = wy - q5 @ (q5.T @ wy)
+    return t_btjd, psi, al_pos, al_err, q5, resid5
 
 
 def _a0_mas_to_dark_mass_mjup(
@@ -278,58 +336,18 @@ def check_gaia_epoch_astrometry(
     so low RUWE never clears a near-equal-mass luminous SB2 without RV constraints.
     """
     periods = _sample_periods(period_posterior, period_days, n_draws=n_period_draws, seed=seed)
-    n_epochs = len(epoch_astro.al_pos_mas) if epoch_astro is not None else 0
+    prep = _prepare_five_param_astrometry(epoch_astro) if epoch_astro is not None else None
+    n_epochs = int(prep[0].size) if prep is not None else (
+        len(epoch_astro.al_pos_mas) if epoch_astro is not None else 0
+    )
 
     m_max_draws: list[float] = []
     m_det_implied: float = 0.0
 
-    if epoch_astro is not None and n_epochs >= 6:
-        t_btjd = np.asarray(epoch_astro.t_btjd, dtype=float)
-        t_jy = np.asarray(epoch_astro.t_jyear, dtype=float)
-        psi = np.asarray(epoch_astro.scan_angle_psi_rad, dtype=float)
-        al_pos = np.asarray(epoch_astro.al_pos_mas, dtype=float)
-        al_err = np.asarray(epoch_astro.al_err_mas, dtype=float)
-        plx_f = (
-            np.asarray(epoch_astro.parallax_factor_al, dtype=float)
-            if len(epoch_astro.parallax_factor_al) == n_epochs
-            else np.zeros_like(t_btjd)
-        )
-        ok = (
-            np.isfinite(t_btjd)
-            & np.isfinite(t_jy)
-            & np.isfinite(psi)
-            & np.isfinite(al_pos)
-            & np.isfinite(al_err)
-            & (al_err > 0.0)
-        )
-        t_btjd, t_jy, psi, al_pos, al_err, plx_f = (
-            t_btjd[ok],
-            t_jy[ok],
-            psi[ok],
-            al_pos[ok],
-            al_err[ok],
-            plx_f[ok],
-        )
-        n_epochs = int(t_btjd.size)
-
-    if epoch_astro is not None and n_epochs >= 6:
-        dt_yr = t_jy - float(np.median(t_jy))
-        # 5-parameter astrometric null design matrix: [dRA*, dDec, dpmRA, dpmDec, dPlx]
-        x5 = np.column_stack(
-            [
-                np.sin(psi),
-                np.cos(psi),
-                dt_yr * np.sin(psi),
-                dt_yr * np.cos(psi),
-                plx_f,
-            ]
-        )
-        w5 = x5 / al_err[:, None]
-        wy = al_pos / al_err
-        beta5, *_ = np.linalg.lstsq(w5, wy, rcond=None)
-        resid5 = wy - w5 @ beta5
+    if prep is not None:
+        t_btjd, psi, _al_pos, al_err, q5, resid5 = prep
         chi2_null = float(np.sum(resid5**2))
-        dof5 = max(n_epochs - 5, 1)
+        dof5 = max(n_epochs - q5.shape[1], 1)
         if ruwe is None:
             ruwe = math.sqrt(chi2_null / dof5)
 
@@ -351,8 +369,7 @@ def check_gaia_epoch_astrometry(
             )
             # Project out the 5-parameter astrometric absorption!
             ws = unit_sig / al_err
-            beta_s, *_ = np.linalg.lstsq(w5, ws, rcond=None)
-            unit_perp = ws - w5 @ beta_s
+            unit_perp = ws - q5 @ (q5.T @ ws)
             norm2 = float(np.sum(unit_perp**2))
             if norm2 <= 1e-12:
                 m_max_draws.append(1000.0)
@@ -593,7 +610,8 @@ def check_joint_match(
     t0_err_days: float = 0.05,
 ) -> CheckResult:
     """Joint likelihood fit combining Gaia epoch astrometry + TESS T0 + optional RVs."""
-    has_astro = epoch_astro is not None and len(epoch_astro.al_pos_mas) >= 6
+    prep = _prepare_five_param_astrometry(epoch_astro) if epoch_astro is not None else None
+    has_astro = prep is not None
     has_rv = (
         rv_times_btjd is not None
         and rv_ms is not None
@@ -636,14 +654,11 @@ def check_joint_match(
             explanation="Joint orbit fit executed via external orbit backend.",
         )
 
-    if has_astro:
-        assert epoch_astro is not None
-        t_a = np.asarray(epoch_astro.t_btjd, dtype=float)
-        psi = np.asarray(epoch_astro.scan_angle_psi_rad, dtype=float)
-        al_pos = np.asarray(epoch_astro.al_pos_mas, dtype=float)
-        al_err = np.asarray(epoch_astro.al_err_mas, dtype=float)
+    if prep is not None:
+        t_a, psi, _al_pos, al_err, q5, resid5 = prep
     else:
-        t_a = psi = al_pos = al_err = np.array([], dtype=float)
+        t_a = psi = al_err = resid5 = np.array([], dtype=float)
+        q5 = np.zeros((0, 5), dtype=float)
 
     if has_rv:
         t_r = np.asarray(rv_times_btjd, dtype=float)
@@ -681,7 +696,9 @@ def check_joint_match(
                 big_omega_rad=big_o,
                 scan_psi_rad=psi,
             )
-            res_parts.append((al_pos - al_mod) / al_err)
+            ws = al_mod / al_err
+            ws_perp = ws - q5 @ (q5.T @ ws)
+            res_parts.append(resid5 - ws_perp)
         if t_r.size > 0:
             # Host star RV: v_r(t) = gamma + K_star * (cos(nu + omega_star) + e * cos(omega_star))
             k_star = (
@@ -720,17 +737,18 @@ def check_joint_match(
     assert best is not None
 
     chi2_joint = float(np.sum(best.fun**2))
-    # Null model: constant astrometry (0) + constant RV (weighted mean)
+    # Null model: 5-parameter astrometry only (`resid5`) + constant RV (weighted mean)
     chi2_null = 0.0
     if t_a.size > 0:
-        chi2_null += float(np.sum((al_pos / al_err) ** 2))
+        chi2_null += float(np.sum(resid5**2))
     if t_r.size > 0:
         w_r = 1.0 / (e_r**2)
         g_null = float(np.sum(w_r * y_r) / np.sum(w_r))
         chi2_null += float(np.sum(((y_r - g_null) / e_r) ** 2))
 
+    n_astro_dof_used = q5.shape[1] if t_a.size > 0 else 0
     n_fit_params = 5 if t_r.size == 0 else 6
-    dof = max(n_obs - n_fit_params, 1)
+    dof = max(n_obs - n_astro_dof_used - n_fit_params, 1)
     chi2_red = chi2_joint / dof
     bic_null = chi2_null + (1.0 if t_r.size > 0 else 0.0) * math.log(max(n_obs, 2))
     bic_joint = chi2_joint + n_fit_params * math.log(max(n_obs, 2))

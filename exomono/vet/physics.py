@@ -22,7 +22,7 @@ from typing import Any, Sequence
 from absl import logging
 import numpy as np
 from pydantic import BaseModel, Field
-from scipy import optimize, special
+from scipy import optimize
 
 from exomono import config
 from exomono.constants import (
