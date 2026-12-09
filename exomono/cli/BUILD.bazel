@@ -70,3 +70,49 @@ py_binary(
         "@pypi//numpy",
     ],
 )
+
+py_library(
+    name = "vet_candidate_lib",
+    srcs = ["vet_candidate.py"],
+    deps = [
+        ":init",
+        "//exomono:config",
+        "//exomono:constants",
+        "//exomono/data:archives",
+        "//exomono/data:gaia_dr4",
+        "//exomono/data:tess",
+        "//exomono/detect:detrend",
+        "//exomono/storage:cache_manager",
+        "//exomono/storage:db",
+        "//exomono/vet:fpp",
+        "//exomono/vet:gaia_vet",
+        "//exomono/vet:instrumental",
+        "//exomono/vet:novelty",
+        "//exomono/vet:physics",
+        "//exomono/vet:pixel_vet",
+        "//exomono/vet:schema",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)
+
+py_binary(
+    name = "vet_candidate",
+    srcs = ["vet_candidate.py"],
+    deps = [":vet_candidate_lib"],
+)
+
+py_test(
+    name = "vet_candidate_test",
+    size = "medium",
+    srcs = ["vet_candidate_test.py"],
+    deps = [
+        ":vet_candidate_lib",
+        "//exomono:constants",
+        "//exomono/storage:db",
+        "//exomono/vet:physics",
+        "//exomono/vet:schema",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)

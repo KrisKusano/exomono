@@ -6,19 +6,31 @@ downstream archival period exclusion is strictly SNR-aware.
 
 from __future__ import annotations
 
+import csv
+import io
+import math
 from typing import Any
 
 from absl import logging
 import httpx
+import numpy as np
 from pydantic import BaseModel, Field
+
+from exomono.constants import BTJD_OFFSET
 
 NASA_EXOPLANET_TAP_URL = "https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
 VIZIER_TAP_URL = "https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync"
+VIZIER_ASU_FALLBACK_URL = "https://vizier.cfa.harvard.edu/viz-bin/asu-tsv"
+EXOFOP_TARGET_URL = "https://exofop.ipac.caltech.edu/tess/target.php"
+ZTF_LIGHTCURVE_URL = "https://irsa.ipac.caltech.edu/cgi-bin/ZTF/nph_light_curves"
+ASASSN_SKYPATROL_URL = "https://asas-sn.osu.edu/photometry"
+DASCH_API_URL = "https://starglass.cfa.harvard.edu/dasch/api/v1/lightcurve"
+ESO_TAP_URL = "https://archive.eso.org/tap_obs/sync"
 SIMBAD_TAP_URLS = (
     "https://simbad.cds.unistra.fr/simbad/sim-tap/sync",
     "https://simbad.harvard.edu/simbad/sim-tap/sync",
 )
-SKYBOT_CONE_URL = "https://vo.imcce.fr/webservices/skybot/skybotconesearch_query.php"
+SKYBOT_CONE_URL = "https://ssp.imcce.fr/webservices/skybot/api/conesearch.php"
 SCIX_SEARCH_URL = "https://api.adsabs.harvard.edu/v1/search/query"
 
 # Known-EB, monotransit, duotransit, and acceleration VizieR catalogs.
@@ -279,6 +291,233 @@ class ArchiveClient:
         docs = resp.json().get("response", {}).get("docs", [])
         return [str(d["bibcode"]) for d in docs if "bibcode" in d]
 
+    def query_vizier_cone(
+        self,
+        catalog_id: str,
+        ra_deg: float,
+        dec_deg: float,
+        radius_arcsec: float = 15.0,
+        max_rows: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Execute an ADQL cone query against VizieR TAP for `catalog_id`."""
+        radius_deg = radius_arcsec / 3600.0
+        coord_pairs = (
+            ("RA_ICRS", "DE_ICRS")
+            if catalog_id.startswith("I/358")
+            else ("RAJ2000", "DEJ2000")
+        )
+        candidates = (coord_pairs, ("RA_ICRS", "DE_ICRS"), ("_RAJ2000", "_DEJ2000"))
+        last_exc: Exception | None = None
+        seen: set[tuple[str, str]] = set()
+        for ra_col, dec_col in candidates:
+            if (ra_col, dec_col) in seen:
+                continue
+            seen.add((ra_col, dec_col))
+            adql = (
+                f'SELECT TOP {int(max_rows)} * FROM "{catalog_id}" '
+                f"WHERE 1=CONTAINS(POINT('ICRS', {ra_col}, {dec_col}), "
+                f"CIRCLE('ICRS', {ra_deg:.7f}, {dec_deg:.7f}, {radius_deg:.6f}))"
+            )
+            try:
+                resp = self._http.post(
+                    VIZIER_TAP_URL,
+                    data={
+                        "REQUEST": "doQuery",
+                        "LANG": "ADQL",
+                        "FORMAT": "json",
+                        "QUERY": adql,
+                    },
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+                cols = [c["name"] for c in payload.get("metadata", [])]
+                return [dict(zip(cols, row)) for row in payload.get("data", [])]
+            except httpx.HTTPStatusError as exc:
+                last_exc = exc
+                if exc.response.status_code in (400, 404):
+                    continue
+                break
+            except Exception as exc:  # pylint: disable=broad-except
+                last_exc = exc
+                logging.warning("VizieR TAP failed on %s (%s): %s", catalog_id, ra_col, exc)
+                break
+
+        # Fallback: VizieR Harvard ASU TSV cone search (handles CDS TAP outages).
+        try:
+            resp = self._http.get(
+                VIZIER_ASU_FALLBACK_URL,
+                params={
+                    "-source": catalog_id,
+                    "-c": f"{ra_deg:.7f} {dec_deg:+.7f}",
+                    "-c.rs": f"{radius_arcsec:.2f}",
+                    "-out.max": str(int(max_rows)),
+                },
+            )
+            resp.raise_for_status()
+            return _parse_vizier_asu_tsv(resp.text)
+        except Exception as exc:  # pylint: disable=broad-except
+            if last_exc is not None:
+                raise last_exc from exc
+            raise
+
+    def query_exofop_ctois(self, tic_id: int) -> list[dict[str, Any]]:
+        """Query ExoFOP-TESS target JSON endpoint for Community TOIs (CTOIs)."""
+        resp = self._http.get(
+            EXOFOP_TARGET_URL,
+            params={"id": str(int(tic_id)), "json": "1"},
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        ctois = payload.get("ctois") or []
+        return [dict(row) for row in ctois if isinstance(row, dict)]
+
+    def query_binnenfeld26_matches(
+        self,
+        tic_id: int | None = None,
+        source_id: int | None = None,
+        ra_deg: float | None = None,
+        dec_deg: float | None = None,
+        radius_arcsec: float = 15.0,
+        local_table: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Check Binnenfeld et al. (2026, arXiv:2612.03385) Gaia DR4 x TESS matches."""
+        matches: list[dict[str, Any]] = []
+        if local_table:
+            for row in local_table:
+                if tic_id is not None and row.get("tic_id") is not None:
+                    if int(row["tic_id"]) == int(tic_id):
+                        matches.append(dict(row))
+                        continue
+                if source_id is not None:
+                    sid_val = row.get("source_id") or row.get("gaia_dr4_source_id")
+                    if sid_val is not None and int(sid_val) == int(source_id):
+                        matches.append(dict(row))
+                        continue
+                if (
+                    ra_deg is not None
+                    and dec_deg is not None
+                    and row.get("ra_deg") is not None
+                    and row.get("dec_deg") is not None
+                ):
+                    cos_d = max(math.cos(math.radians(dec_deg)), 1e-6)
+                    d_ra = (float(row["ra_deg"]) - ra_deg) * cos_d * 3600.0
+                    d_dec = (float(row["dec_deg"]) - dec_deg) * 3600.0
+                    if math.hypot(d_ra, d_dec) <= radius_arcsec:
+                        matches.append(dict(row))
+            if matches:
+                return matches
+
+        cat_id = VIZIER_CATALOGS.get("binnenfeld2026")
+        if cat_id and ra_deg is not None and dec_deg is not None:
+            try:
+                return self.query_vizier_cone(
+                    cat_id, ra_deg=ra_deg, dec_deg=dec_deg, radius_arcsec=radius_arcsec
+                )
+            except Exception as exc:  # pylint: disable=broad-except
+                logging.debug("Binnenfeld26 VizieR lookup unavailable: %s", exc)
+        return matches
+
+    def fetch_archival_lightcurve(
+        self,
+        survey_name: str,
+        ra_deg: float,
+        dec_deg: float,
+        tic_id: int | None = None,
+        target_mag: float | None = None,
+        radius_arcsec: float = 5.0,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Fetch archival photometry as `(time_btjd, flux, flux_err)` with saturation check."""
+        empty = (
+            np.array([], dtype=float),
+            np.array([], dtype=float),
+            np.array([], dtype=float),
+        )
+        norm_name = survey_name.strip().lower().replace("-", "_").replace("/", "_")
+        spec = next(
+            (
+                s
+                for s in ARCHIVAL_SURVEYS
+                if s.name.lower().replace("-", "_").replace("/", "_") == norm_name
+            ),
+            None,
+        )
+        if spec is not None and target_mag is not None:
+            if target_mag < spec.bright_saturation_mag:
+                logging.info(
+                    "Skipping %s archival light curve: target mag %.2f brighter than saturation %.2f.",
+                    spec.name,
+                    target_mag,
+                    spec.bright_saturation_mag,
+                )
+                return empty
+            if target_mag > spec.faint_limit_mag:
+                logging.info(
+                    "Skipping %s archival light curve: target mag %.2f fainter than limit %.2f.",
+                    spec.name,
+                    target_mag,
+                    spec.faint_limit_mag,
+                )
+                return empty
+
+        rows: list[dict[str, Any]] = []
+        if norm_name == "ztf":
+            resp = self._http.get(
+                ZTF_LIGHTCURVE_URL,
+                params={
+                    "POS": f"CIRCLE {ra_deg:.6f} {dec_deg:.6f} {radius_arcsec / 3600.0:.6f}",
+                    "FORMAT": "CSV",
+                },
+            )
+            resp.raise_for_status()
+            rows = _parse_csv_rows(resp.text)
+        elif norm_name in ("superwasp", "kelt", "hatnet"):
+            table_map = {
+                "superwasp": "superwasp_ts",
+                "kelt": "kelt_ts",
+                "hatnet": "hatnet_ts",
+            }
+            table = table_map[norm_name]
+            adql = (
+                f"SELECT * FROM {table} WHERE 1=CONTAINS("
+                f"POINT('ICRS', ra, dec), "
+                f"CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, {radius_arcsec / 3600.0:.6f}))"
+            )
+            rows = self.query_nasa_exoplanet_archive(adql)
+        elif norm_name == "ngts":
+            adql = (
+                "SELECT TOP 5000 * FROM ngts.photometry WHERE 1=CONTAINS("
+                f"POINT('ICRS', s_ra, s_dec), "
+                f"CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, {radius_arcsec / 3600.0:.6f}))"
+            )
+            resp = self._http.post(
+                ESO_TAP_URL,
+                data={"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "json", "QUERY": adql},
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            cols = [c["name"] for c in payload.get("metadata", [])]
+            rows = [dict(zip(cols, r)) for r in payload.get("data", [])]
+        elif norm_name in ("asas_sn", "asassn"):
+            resp = self._http.get(
+                ASASSN_SKYPATROL_URL,
+                params={"ra": f"{ra_deg:.6f}", "dec": f"{dec_deg:.6f}", "format": "json"},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            rows = data if isinstance(data, list) else data.get("data", [])
+        elif norm_name in ("dasch_dr7", "dasch"):
+            resp = self._http.get(
+                DASCH_API_URL,
+                params={"ra": f"{ra_deg:.6f}", "dec": f"{dec_deg:.6f}", "radius": f"{radius_arcsec:.1f}"},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            rows = data if isinstance(data, list) else data.get("data", [])
+        else:
+            raise ValueError(f"Unsupported archival light-curve survey: {survey_name}")
+
+        return _rows_to_normalized_lightcurve(rows)
+
     def check_novelty(
         self, tic_id: int, ra_deg: float, dec_deg: float
     ) -> NoveltyReport:
@@ -322,6 +561,21 @@ class ArchiveClient:
         )
 
 
+def _parse_skybot_coord(val: str, is_ra_hours: bool) -> float:
+    """Parse either decimal degrees or SkyBoT sexagesimal `HH MM SS` / `+DD MM SS`."""
+    tokens = val.strip().split()
+    if len(tokens) == 1:
+        return float(tokens[0])
+    if len(tokens) == 3:
+        d = float(tokens[0])
+        m = float(tokens[1])
+        s = float(tokens[2])
+        sign = -1.0 if tokens[0].startswith("-") or d < 0.0 else 1.0
+        deg = sign * (abs(d) + m / 60.0 + s / 3600.0)
+        return deg * 15.0 if is_ra_hours else deg
+    raise ValueError(f"Unrecognized coordinate format: {val}")
+
+
 def parse_skybot_text(
     text: str, aperture_radius_arcsec: float = 60.0
 ) -> list[SkyBoTMatch]:
@@ -336,8 +590,8 @@ def parse_skybot_text(
             continue
         try:
             name = parts[1]
-            ra_deg = float(parts[2])
-            dec_deg = float(parts[3])
+            ra_deg = _parse_skybot_coord(parts[2], is_ra_hours=True)
+            dec_deg = _parse_skybot_coord(parts[3], is_ra_hours=False)
             obj_class = parts[4]
             vmag = float(parts[5]) if parts[5] not in ("", "nan") else None
             sep_arcsec = float(parts[7])
@@ -356,3 +610,113 @@ def parse_skybot_text(
             )
         )
     return sorted(matches, key=lambda m: m.separation_arcsec)
+
+
+def _parse_vizier_asu_tsv(tsv_text: str) -> list[dict[str, Any]]:
+    """Parse VizieR `asu-tsv` response (skipping `#` comments and unit/separator lines)."""
+    data_lines = [
+        ln for ln in tsv_text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")
+    ]
+    if len(data_lines) < 4:
+        return []
+    headers = [h.strip() for h in data_lines[0].split("\t")]
+    # Line 1 = units, Line 2 = dashes ('---'), Lines 3+ = data rows
+    rows: list[dict[str, Any]] = []
+    for ln in data_lines[3:]:
+        if set(ln.replace("\t", "").strip()) <= {"-"}:
+            continue
+        vals = [v.strip() for v in ln.split("\t")]
+        row: dict[str, Any] = {}
+        for h, v in zip(headers, vals):
+            if v == "":
+                row[h] = None
+            else:
+                try:
+                    row[h] = int(v) if v.isdigit() else float(v)
+                except ValueError:
+                    row[h] = v
+        rows.append(row)
+    return rows
+
+
+def _parse_csv_rows(csv_text: str) -> list[dict[str, Any]]:
+    lines = [ln for ln in csv_text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if not lines:
+        return []
+    reader = csv.DictReader(io.StringIO("\n".join(lines)))
+    return [
+        {str(k).strip().lower(): v for k, v in row.items() if k is not None}
+        for row in reader
+    ]
+
+
+def _pick_row_float(row: dict[str, Any], keys: tuple[str, ...]) -> float | None:
+    lower_row = {str(k).lower(): v for k, v in row.items()}
+    for key in keys:
+        if key in lower_row and lower_row[key] not in (None, "", "nan", "NaN", "null"):
+            try:
+                val = float(lower_row[key])
+                if math.isfinite(val):
+                    return val
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _rows_to_normalized_lightcurve(
+    rows: list[dict[str, Any]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    times: list[float] = []
+    fluxes: list[float] = []
+    errs: list[float] = []
+    is_mag = False
+
+    for row in rows:
+        t_btjd = _pick_row_float(row, ("t_btjd", "btjd"))
+        if t_btjd is None:
+            jd = _pick_row_float(row, ("hjd", "bjd", "jd", "tmid", "time_jd"))
+            if jd is not None:
+                t_btjd = jd - BTJD_OFFSET if jd > 2_400_000.0 else jd + 2_400_000.0 - BTJD_OFFSET
+            else:
+                mjd = _pick_row_float(row, ("mjd", "hmjd", "t_mjd"))
+                if mjd is not None:
+                    t_btjd = (mjd + 2_400_000.5) - BTJD_OFFSET
+        if t_btjd is None:
+            continue
+
+        flux = _pick_row_float(row, ("flux", "rel_flux", "tamflux2", "flux_norm"))
+        ferr = _pick_row_float(row, ("flux_err", "rel_flux_err", "flux_error", "err"))
+        if flux is not None:
+            times.append(t_btjd)
+            fluxes.append(flux)
+            errs.append(ferr if ferr is not None and ferr > 0.0 else 0.005 * abs(flux))
+            continue
+
+        mag = _pick_row_float(row, ("mag", "vmag", "tmag", "gmag", "mag_autocorr"))
+        merr = _pick_row_float(row, ("magerr", "mag_err", "e_mag", "err"))
+        if mag is not None:
+            is_mag = True
+            times.append(t_btjd)
+            fluxes.append(mag)
+            errs.append(merr if merr is not None and merr > 0.0 else 0.01)
+
+    if not times:
+        empty = np.array([], dtype=float)
+        return empty, empty.copy(), empty.copy()
+
+    t_arr = np.asarray(times, dtype=float)
+    f_arr = np.asarray(fluxes, dtype=float)
+    e_arr = np.asarray(errs, dtype=float)
+    order = np.argsort(t_arr)
+    t_arr, f_arr, e_arr = t_arr[order], f_arr[order], e_arr[order]
+
+    if is_mag:
+        med_mag = float(np.median(f_arr))
+        rel_flux = 10.0 ** (-0.4 * (f_arr - med_mag))
+        rel_err = rel_flux * (0.4 * math.log(10.0)) * e_arr
+        return t_arr, rel_flux, rel_err
+
+    med_flux = float(np.median(f_arr))
+    if med_flux > 0.0:
+        return t_arr, f_arr / med_flux, e_arr / med_flux
+    return t_arr, f_arr, e_arr

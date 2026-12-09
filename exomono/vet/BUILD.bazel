@@ -72,3 +72,147 @@ py_test(
         "@pypi//numpy",
     ],
 )
+
+py_library(
+    name = "physics",
+    srcs = ["physics.py"],
+    deps = [
+        ":init",
+        ":schema",
+        "//exomono:config",
+        "//exomono:constants",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+        "@pypi//pydantic",
+        "@pypi//scipy",
+    ],
+)
+
+py_library(
+    name = "gaia_vet",
+    srcs = ["gaia_vet.py"],
+    deps = [
+        ":init",
+        ":physics",
+        ":schema",
+        "//exomono:constants",
+        "//exomono/data:gaia_dr4",
+        "//exomono/detect:astrometry_predict",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+        "@pypi//scipy",
+    ],
+)
+
+py_library(
+    name = "fpp",
+    srcs = ["fpp.py"],
+    deps = [
+        ":init",
+        ":physics",
+        ":pixel_vet",
+        ":schema",
+        "//exomono:constants",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)
+
+py_library(
+    name = "novelty",
+    srcs = ["novelty.py"],
+    deps = [
+        ":init",
+        ":schema",
+        "//exomono/data:archives",
+        "@pypi//absl_py",
+    ],
+)
+
+py_test(
+    name = "physics_test",
+    size = "medium",
+    srcs = ["physics_test.py"],
+    deps = [
+        ":physics",
+        "//exomono:config",
+        "//exomono:constants",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)
+
+py_test(
+    name = "gaia_vet_test",
+    size = "small",
+    srcs = ["gaia_vet_test.py"],
+    deps = [
+        ":gaia_vet",
+        ":physics",
+        "//exomono:constants",
+        "//exomono/data:gaia_dr4",
+        "//exomono/detect:astrometry_predict",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)
+
+py_test(
+    name = "fpp_test",
+    size = "small",
+    srcs = ["fpp_test.py"],
+    deps = [
+        ":fpp",
+        ":physics",
+        ":pixel_vet",
+        "//exomono:constants",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)
+
+py_test(
+    name = "novelty_test",
+    size = "small",
+    srcs = ["novelty_test.py"],
+    deps = [
+        ":novelty",
+        "//exomono/data:archives",
+        "@pypi//absl_py",
+        "@pypi//httpx",
+    ],
+)
+
+py_test(
+    name = "integration_test",
+    size = "large",
+    srcs = ["integration_test.py"],
+    tags = [
+        "external",
+        "integration",
+        "manual",
+    ],
+    deps = [
+        ":fpp",
+        ":gaia_vet",
+        ":instrumental",
+        ":novelty",
+        ":physics",
+        ":pixel_vet",
+        ":schema",
+        "//exomono:config",
+        "//exomono:constants",
+        "//exomono/cli:vet_candidate_lib",
+        "//exomono/data:archives",
+        "//exomono/data:gaia_dr4",
+        "//exomono/data:tess",
+        "//exomono/detect:detrend",
+        "//exomono/detect:matched_filter",
+        "//exomono/storage:cache_manager",
+        "//exomono/storage:db",
+        "@pypi//absl_py",
+        "@pypi//httpx",
+        "@pypi//lightkurve",
+        "@pypi//numpy",
+    ],
+)
