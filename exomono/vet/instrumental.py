@@ -21,21 +21,15 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from exomono import config
+from exomono.constants import (
+    BTJD_OFFSET,
+    DEFAULT_TESS_SATURATION_TMAG,
+    FLAG_DESAT,
+    FLAG_SEVERE_MASK,
+    FLAG_STRAYLIGHT,
+)
 from exomono.data.archives import ArchiveClient, SkyBoTMatch
 from exomono.vet.schema import CheckResult, CheckStatus
-
-# Verified SPOC TessQualityFlags bitmasks (cross-checked against
-# lightkurve.utils.TessQualityFlags in exomono/data/tess_test.py).
-FLAG_ARGABRIGHTENING = 16  # Bit 5
-FLAG_DESAT = 32  # Bit 6 (reaction wheel momentum dump)
-FLAG_MANUAL_EXCLUDE = 128  # Bit 8
-FLAG_STRAYLIGHT = 2048  # Bit 12
-FLAG_SCATTERED_LIGHT = 4096  # Bit 13
-FLAG_SEVERE_MASK = (
-    FLAG_ARGABRIGHTENING | FLAG_MANUAL_EXCLUDE | FLAG_STRAYLIGHT | FLAG_SCATTERED_LIGHT
-)
-
-BTJD_OFFSET = 2457000.0
 
 
 class CcdEvent(BaseModel):
@@ -180,7 +174,7 @@ def check_asteroid_crossing(
         if duration_hours > 4.0:
             half_d = 0.5 * (duration_hours / 24.0)
             epochs_btjd = [t0_btjd - half_d, t0_btjd, t0_btjd + half_d]
-        by_name: dict[str, SkyBoTMatch] = {}
+        by_zone: dict[tuple[str, bool], SkyBoTMatch] = {}
         for ep in epochs_btjd:
             ep_matches = archive_client.query_skybot_asteroids(
                 ra_deg=ra_deg,
@@ -190,10 +184,11 @@ def check_asteroid_crossing(
                 background_annulus_arcsec=background_annulus_arcsec,
             )
             for m in ep_matches:
-                prev = by_name.get(m.name)
+                key = (m.name, bool(m.in_background_annulus))
+                prev = by_zone.get(key)
                 if prev is None or m.separation_arcsec < prev.separation_arcsec:
-                    by_name[m.name] = m
-        resolved_matches = list(by_name.values())
+                    by_zone[key] = m
+        resolved_matches = list(by_zone.values())
     else:
         return CheckResult(
             name="asteroid_crossing",
@@ -321,9 +316,10 @@ def check_quality_and_pointing(
     reasons: list[str] = []
     sub_statuses: list[CheckStatus] = []
 
-    # 1. Momentum dump (Bit 6 = 32) & severe quality flags.
+    # 1. Momentum dump (Bit 6 = 32), severe quality flags, and Bit 12 Straylight.
     nearest_desat_hours: float | None = None
     severe_flag_frac: float = 0.0
+    straylight_frac: float = 0.0
     if quality is not None and len(quality) == len(t):
         q_sorted = np.asarray(quality, dtype=np.int64)[idx_valid]
         desat_t = t_sorted[(q_sorted & FLAG_DESAT) != 0]
@@ -349,6 +345,13 @@ def check_quality_and_pointing(
                 sub_statuses.append("WARN")
                 reasons.append(
                     f"{100.0 * severe_flag_frac:.0f}% of in-transit cadences have quality flags"
+                )
+            stray_in = int(np.sum((q_sorted[in_mask] & FLAG_STRAYLIGHT) != 0))
+            straylight_frac = stray_in / float(n_in)
+            if straylight_frac >= 0.5:
+                sub_statuses.append("WARN")
+                reasons.append(
+                    f"{100.0 * straylight_frac:.0f}% of in-transit cadences flagged Straylight (Bit 12)"
                 )
 
     # 2. Orbit / sector edge proximity (split on gaps > break_tol = sector_edge_buffer_days).
@@ -466,6 +469,7 @@ def check_quality_and_pointing(
         metrics={
             "nearest_desat_hours": nearest_desat_hours,
             "severe_quality_frac": float(severe_flag_frac),
+            "straylight_frac": float(straylight_frac),
             "min_orbit_edge_days": float(min_edge_days),
             "sap_bkg_zscore": bkg_zscore,
             "pointing_zscore": pointing_zscore,
@@ -477,9 +481,9 @@ def check_quality_and_pointing(
 
 def check_saturated_star_guard(
     tmag: float,
-    saturation_tmag: float = 6.8,
+    saturation_tmag: float = DEFAULT_TESS_SATURATION_TMAG,
 ) -> CheckResult:
-    """Flag bright saturated stars (T <= 6.8) whose bleed columns affect centroids."""
+    """Flag bright saturated stars (T <= 7.5 per TESS Instrument Handbook)."""
     is_sat = bool(tmag <= saturation_tmag)
     if is_sat:
         return CheckResult(
@@ -514,18 +518,30 @@ def check_multi_aperture_depth(
     depths_by_source: Mapping[str, tuple[float, float]],
     warn_sigma: float = 2.5,
     fail_sigma: float = 4.0,
+    crowdsap: float | None = None,
 ) -> CheckResult:
     """Compare transit depth (ppm, err_ppm) across pipelines and aperture sizes.
 
     Catches pipeline-only artifacts (dip present in PDCSAP but absent in SAP/QLP)
     and severe aperture-dependent background blends (large aperture significantly
     deeper than small aperture).
+
+    Note: `PDCSAP` is crowding-corrected by `CROWDSAP` (`delta_PDCSAP = delta_SAP / CROWDSAP`),
+    whereas raw `SAP` is not. When comparing `PDCSAP` against raw `SAP` in a
+    crowded field, pass `crowdsap` (in `(0, 1]`) so `SAP` is crowding-corrected
+    before comparison, or supply crowding-corrected depths directly.
     """
-    valid: list[tuple[str, float, float]] = [
-        (k, float(d), float(e))
-        for k, (d, e) in depths_by_source.items()
-        if np.isfinite(d) and np.isfinite(e) and e > 0.0
-    ]
+    apply_crowdsap = crowdsap is not None and 0.0 < crowdsap <= 1.0
+    valid: list[tuple[str, float, float]] = []
+    for k, (d, e) in depths_by_source.items():
+        df, ef = float(d), float(e)
+        if not (np.isfinite(df) and np.isfinite(ef) and ef > 0.0):
+            continue
+        if apply_crowdsap and k.upper() == "SAP":
+            assert crowdsap is not None
+            df = df / float(crowdsap)
+            ef = ef / float(crowdsap)
+        valid.append((k, df, ef))
     if len(valid) < 2:
         return CheckResult(
             name="multi_aperture_depth",
@@ -584,6 +600,7 @@ def check_multi_aperture_depth(
             "min_depth_ppm": float(min_depth),
             "max_depth_ppm": float(max_depth),
             "depth_ratio": float(depth_ratio) if np.isfinite(depth_ratio) else None,
+            "crowdsap_applied": float(crowdsap) if apply_crowdsap else None,
         },
         explanation=explanation,
     )

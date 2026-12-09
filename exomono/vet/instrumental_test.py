@@ -6,6 +6,7 @@ from absl.testing import absltest
 import numpy as np
 
 from exomono import config
+from exomono import constants
 from exomono.data.archives import SkyBoTMatch
 from exomono.vet import instrumental
 from exomono.vet.schema import aggregate_status
@@ -119,6 +120,54 @@ class InstrumentalVetTest(absltest.TestCase):
         )
         self.assertEqual(res_warn.status, "WARN")
 
+    def test_multi_epoch_asteroid_preserves_background_annulus_hit(self):
+        """Regression test: aperture hit at midpoint must not overwrite ingress annulus hit."""
+
+        class _FakeArchiveClient:
+            def query_skybot_asteroids(
+                self,
+                ra_deg: float,
+                dec_deg: float,
+                epoch_jd: float,
+                aperture_radius_arcsec: float,
+                background_annulus_arcsec: float,
+            ) -> list[SkyBoTMatch]:
+                if epoch_jd < constants.BTJD_OFFSET + 1830.0:
+                    return [
+                        SkyBoTMatch(
+                            name="(1) Ceres",
+                            object_class="MB",
+                            ra_deg=ra_deg,
+                            dec_deg=dec_deg,
+                            separation_arcsec=90.0,
+                            vmag=12.0,
+                            in_background_annulus=True,
+                        )
+                    ]
+                return [
+                    SkyBoTMatch(
+                        name="(1) Ceres",
+                        object_class="MB",
+                        ra_deg=ra_deg,
+                        dec_deg=dec_deg,
+                        separation_arcsec=20.0,
+                        vmag=12.0,
+                        in_background_annulus=False,
+                    )
+                ]
+
+        res = instrumental.check_asteroid_crossing(
+            t0_btjd=1830.0,
+            target_tmag=9.5,
+            archive_client=_FakeArchiveClient(),  # type: ignore[arg-type]
+            ra_deg=277.94,
+            dec_deg=56.65,
+            duration_hours=6.0,
+        )
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.metrics["n_background_matches"], 1)
+        self.assertEqual(res.metrics["n_aperture_matches"], 1)
+
     def test_momentum_dump_bit6_kills_candidate(self):
         t = np.arange(1816.0, 1843.0, 30.0 / 1440.0)
         q = np.zeros(t.size, dtype=np.int64)
@@ -170,8 +219,28 @@ class InstrumentalVetTest(absltest.TestCase):
         self.assertEqual(res_edge.status, "WARN")
         self.assertLess(res_edge.metrics["min_orbit_edge_days"], 0.5)
 
+    def test_coarse_point_fails_while_straylight_warns(self):
+        t = np.arange(1816.0, 1843.0, 30.0 / 1440.0)
+        in_tr = np.abs(t - 1830.0) <= 0.25
+
+        q_coarse = np.zeros(t.size, dtype=np.int64)
+        q_coarse[in_tr] = constants.FLAG_COARSE_POINT
+        res_coarse = instrumental.check_quality_and_pointing(
+            time_btjd=t, t0_btjd=1830.0, duration_hours=12.0, quality=q_coarse
+        )
+        self.assertEqual(res_coarse.status, "FAIL")
+
+        q_stray = np.zeros(t.size, dtype=np.int64)
+        q_stray[in_tr] = constants.FLAG_STRAYLIGHT
+        res_stray = instrumental.check_quality_and_pointing(
+            time_btjd=t, t0_btjd=1830.0, duration_hours=12.0, quality=q_stray
+        )
+        self.assertEqual(res_stray.status, "WARN")
+        self.assertGreaterEqual(res_stray.metrics["straylight_frac"], 0.9)
+
     def test_saturated_star_guard_and_multi_aperture_depth(self):
-        res_sat = instrumental.check_saturated_star_guard(tmag=6.1)
+        # T = 7.2 is saturated per TESS Instrument Handbook (onset ~7.5).
+        res_sat = instrumental.check_saturated_star_guard(tmag=7.2)
         self.assertEqual(res_sat.status, "WARN")
         self.assertTrue(res_sat.metrics["is_saturated"])
 
@@ -182,6 +251,17 @@ class InstrumentalVetTest(absltest.TestCase):
             }
         )
         self.assertEqual(res_vanished.status, "FAIL")
+
+        # Crowding-corrected comparison: PDCSAP=5000 ppm vs raw SAP=3000 ppm at CROWDSAP=0.6.
+        res_crowded = instrumental.check_multi_aperture_depth(
+            {
+                "PDCSAP": (5000.0, 120.0),
+                "SAP": (3000.0, 100.0),
+            },
+            crowdsap=0.6,
+        )
+        self.assertEqual(res_crowded.status, "PASS")
+        self.assertAlmostEqual(res_crowded.metrics["crowdsap_applied"], 0.6)
 
 
 if __name__ == "__main__":

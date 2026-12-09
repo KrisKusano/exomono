@@ -62,8 +62,9 @@ class PixelVetTest(parameterized.TestCase):
         n_in_approx = 24
         pixel_noise = 10.0
         sigma_diff_peak = pixel_noise * np.sqrt(1.0 / n_in_approx + 1.0 / 160.0)
-        # Integrated PRF norm factor ~ sqrt(4 * pi * sigma^2) for matched amplitude.
-        dip_amp = target_diff_snr * sigma_diff_peak * 4.5
+        # Integrated PRF norm factor = sqrt(4 * pi * sigma^2) (~3.01 for sigma=0.85).
+        prf_norm = float(np.sqrt(4.0 * np.pi * (pixel_vet.DEFAULT_TESS_PRF_SIGMA_PIX ** 2)))
+        dip_amp = target_diff_snr * sigma_diff_peak * prf_norm
         t, cube = _simulate_tpf_cube(
             rng=rng,
             target_col=5.2,
@@ -123,6 +124,85 @@ class PixelVetTest(parameterized.TestCase):
             0.01,
             msg=f"On-target false-kill rate {false_kill_rate:.3%} exceeded 1% ({n_false_kills}/{n_trials}).",
         )
+
+    def test_on_target_moderate_snr_zero_floor_false_kill_rate_at_most_one_percent(self):
+        """Regression test: 2D chi2_2 -> 1D Gaussian sigma keeps FPR <= 1% even at SNR~8 and floor=0."""
+        rng = np.random.default_rng(3030)
+        n_trials = 200
+        n_false_kills = 0
+        for _ in range(n_trials):
+            t, cube = _simulate_tpf_cube(
+                rng=rng,
+                n_times=120,
+                n_rows=9,
+                n_cols=9,
+                target_col=4.3,
+                target_row=4.2,
+                eclipse_col=4.3,
+                eclipse_row=4.2,
+                dip_amp_flux=110.0,
+                pixel_noise_sigma=12.0,
+            )
+            res = pixel_vet.compute_difference_image_centroid(
+                flux_cube=cube,
+                time_btjd=t,
+                t0_btjd=1830.0,
+                duration_hours=12.0,
+                target_col=4.3,
+                target_row=4.2,
+                systematic_floor_pix=0.0,
+            )
+            if res.status == "FAIL":
+                n_false_kills += 1
+
+        false_kill_rate = n_false_kills / float(n_trials)
+        self.assertLessEqual(
+            false_kill_rate,
+            0.01,
+            msg=(
+                f"Moderate-SNR zero-floor on-target false-kill rate "
+                f"{false_kill_rate:.3%} exceeded 1% ({n_false_kills}/{n_trials})."
+            ),
+        )
+
+    def test_lkprf_model_wrapper_has_zero_centroid_bias(self):
+        """Regression test: LkPrfModel evaluates directly on integer TPF grid."""
+        g_prf = pixel_vet.GaussianPrfModel()
+
+        class _MockLkPrf:
+            def evaluate(self, targets, origin, shape):
+                cy, cx = targets[0]
+                row0, col0 = origin
+                n_rows, n_cols = shape
+                cols, rows = np.meshgrid(
+                    col0 + np.arange(n_cols, dtype=float),
+                    row0 + np.arange(n_rows, dtype=float),
+                )
+                return g_prf.evaluate(cols, rows, cx, cy)[None, :, :]
+
+        lk_model = pixel_vet.LkPrfModel(_MockLkPrf())
+        rng = np.random.default_rng(99)
+        t, cube = _simulate_tpf_cube(
+            rng=rng,
+            target_col=5.3,
+            target_row=4.8,
+            eclipse_col=5.3,
+            eclipse_row=4.8,
+            dip_amp_flux=600.0,
+            pixel_noise_sigma=10.0,
+        )
+        res = pixel_vet.compute_difference_image_centroid(
+            flux_cube=cube,
+            time_btjd=t,
+            t0_btjd=1830.0,
+            duration_hours=12.0,
+            target_col=5.3,
+            target_row=4.8,
+            prf_model=lk_model,
+        )
+        self.assertEqual(res.status, "PASS")
+        self.assertEqual(res.metrics["prf_model_type"], "tess_prf")
+        self.assertLess(res.metrics["centroid_offset_pix"], 0.1)
 
     def test_saturated_star_downgrades_centroid_fail_to_warn(self):
         rng = np.random.default_rng(77)
@@ -210,8 +290,18 @@ class PixelVetTest(parameterized.TestCase):
         self.assertEqual(res_warn.status, "WARN")
         self.assertEqual(res_warn.metrics["n_capable_blends"], 1)
         self.assertEqual(res_warn.metrics["required_cone_arcsec"], 210.0)
+        self.assertEqual(res_warn.metrics["aperture_radius_arcsec"], 84.0)
         self.assertEqual(res_warn.metrics["top_neighbor_source_id"], 1002)
         self.assertGreater(res_warn.metrics["dilution_factor"], 1.05)
+
+        # Narrow queried cone downgrades empty-neighbor PASS to WARN.
+        res_narrow = pixel_vet.check_gaia_blend_budget(
+            target_tmag=7.2,
+            observed_depth_ppm=4500.0,
+            neighbors=[],
+            queried_cone_arcsec=60.0,
+        )
+        self.assertEqual(res_narrow.status, "WARN")
 
 
 if __name__ == "__main__":

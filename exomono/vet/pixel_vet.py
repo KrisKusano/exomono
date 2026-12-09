@@ -21,14 +21,18 @@ import numpy as np
 from pydantic import BaseModel
 from scipy.interpolate import RegularGridInterpolator
 from scipy.optimize import least_squares
+from scipy import stats
 
 from exomono import config
+from exomono.constants import (
+    DEFAULT_TESS_PRF_SIGMA_PIX,
+    TESS_PIXEL_SCALE_ARCSEC,
+    TESS_SPOC_CENTROID_SYS_FLOOR_PIX,
+)
 from exomono.data.gaia_dr4 import GaiaNeighbor, adaptive_blend_delta_mag
 from exomono.vet.schema import CheckResult, CheckStatus
 
-TESS_PIXEL_SCALE_ARCSEC = 21.0
-DEFAULT_TESS_PRF_SIGMA_PIX = 0.85  # FWHM ~ 2.0 px (~42")
-DEFAULT_SYSTEMATIC_CENTROID_FLOOR_PIX = 0.03  # ~0.63" SPOC WCS/PRF floor
+DEFAULT_SYSTEMATIC_CENTROID_FLOOR_PIX = TESS_SPOC_CENTROID_SYS_FLOOR_PIX
 
 
 class PrfModel(Protocol):
@@ -98,6 +102,41 @@ class TabulatedPrfModel:
         return self._interp(pts).reshape(col_grid.shape)
 
 
+class LkPrfModel:
+    """Thin wrapper around an `lkprf.TESSPRF`-compatible evaluator.
+
+    Calls `prf.evaluate(targets=[(cy, cx)], origin=(row0, col0), shape=shape)`
+    directly on the integer-pixel TPF grid so subpixel coordinates and PRF
+    width are preserved without grid-spacing distortion.
+    """
+
+    model_type: str = "tess_prf"
+
+    def __init__(self, prf_obj: object) -> None:
+        self._prf = prf_obj
+
+    def evaluate(
+        self,
+        col_grid: np.ndarray,
+        row_grid: np.ndarray,
+        cx: float,
+        cy: float,
+    ) -> np.ndarray:
+        origin_row = float(row_grid[0, 0])
+        origin_col = float(col_grid[0, 0])
+        arr = np.asarray(
+            self._prf.evaluate(  # type: ignore[attr-defined]
+                targets=[(float(cy), float(cx))],
+                origin=(origin_row, origin_col),
+                shape=col_grid.shape,
+            ),
+            dtype=float,
+        )
+        if arr.ndim == 3:
+            arr = arr[0]
+        return arr
+
+
 def load_tess_prf_model(
     camera: int | None = None,
     ccd: int | None = None,
@@ -110,24 +149,12 @@ def load_tess_prf_model(
     Falls back cleanly to `GaussianPrfModel` when `lkprf` or cached PRF FITS
     files are unavailable (e.g., offline unit tests).
     """
-    if camera is not None and ccd is not None and col_pix is not None and row_pix is not None:
+    if camera is not None and ccd is not None:
         try:
             import lkprf  # type: ignore[import-not-found]
 
             prf = lkprf.TESSPRF(camera=camera, ccd=ccd, sector=sector)
-            offsets = np.linspace(-6.0, 6.0, 49)
-            grid = prf.evaluate(
-                targets=[(row_pix, col_pix)],
-                origin=(row_pix - 6.0, col_pix - 6.0),
-                shape=(49, 49),
-            )
-            arr = np.asarray(grid, dtype=float)
-            if arr.ndim == 3:
-                arr = arr[0]
-            total = float(np.sum(arr))
-            if total > 0.0:
-                arr = arr / total
-            return TabulatedPrfModel(offsets, offsets, arr)
+            return LkPrfModel(prf)
         except Exception:  # pylint: disable=broad-except
             pass
     return GaussianPrfModel()
@@ -216,8 +243,22 @@ def compute_difference_image_centroid(
     diff_img = oot_img - in_img
 
     # Empirical per-pixel scatter from out-of-transit time series.
+    # Use 4-sigma-clipped sample std (ddof=1) rather than raw MAD directly so
+    # outlier cadences are rejected while avoiding MAD's ~1.65x higher variance
+    # that can randomly over-weight individual pixels in least squares.
     oot_med = np.nanmedian(oot_cube, axis=0)
-    sigma_pix = 1.4826 * np.nanmedian(np.abs(oot_cube - oot_med), axis=0)
+    oot_mad = 1.4826 * np.nanmedian(np.abs(oot_cube - oot_med), axis=0)
+    clip_ok = np.isfinite(oot_cube) & (
+        (oot_mad[None, :, :] <= 0.0)
+        | (np.abs(oot_cube - oot_med[None, :, :]) <= 4.0 * oot_mad[None, :, :])
+    )
+    oot_clipped = np.where(clip_ok, oot_cube, np.nan)
+    n_clip = np.sum(np.isfinite(oot_clipped), axis=0)
+    sigma_pix = np.where(
+        n_clip >= 3,
+        np.nanstd(oot_clipped, axis=0, ddof=1),
+        oot_mad,
+    )
     std_fallback = np.nanstd(oot_cube, axis=0)
     sigma_pix = np.where(
         np.isfinite(sigma_pix) & (sigma_pix > 0.0), sigma_pix, std_fallback
@@ -272,15 +313,30 @@ def compute_difference_image_centroid(
         model = amp * prf.evaluate(cols, rows, cx, cy) + bg
         return ((model - diff_img) / sigma_diff)[valid_px]
 
-    res = least_squares(
-        _residuals,
-        x0=np.array([amp0, float(peak_col), float(peak_row), bg0], dtype=float),
-        bounds=(
-            [0.0, -0.5, -0.5, -np.inf],
-            [np.inf, float(n_cols) - 0.5, float(n_rows) - 0.5, np.inf],
-        ),
-        method="trf",
+    bounds = (
+        [0.0, -0.5, -0.5, -np.inf],
+        [np.inf, float(n_cols) - 0.5, float(n_rows) - 0.5, np.inf],
     )
+    # Try both the peak-SNR pixel and the nominal target position so moderate-SNR
+    # transits (where a single noise pixel can exceed the PSF peak pixel) do not
+    # get trapped in a spurious noise local minimum; pick strictly by lower cost.
+    starts: list[tuple[float, float]] = [(float(peak_col), float(peak_row))]
+    t_col_c = float(np.clip(target_col, -0.49, float(n_cols) - 0.51))
+    t_row_c = float(np.clip(target_row, -0.49, float(n_rows) - 0.51))
+    if np.hypot(t_col_c - peak_col, t_row_c - peak_row) > 0.25:
+        starts.append((t_col_c, t_row_c))
+
+    res = None
+    for cx0, cy0 in starts:
+        cand = least_squares(
+            _residuals,
+            x0=np.array([amp0, cx0, cy0, bg0], dtype=float),
+            bounds=bounds,
+            method="trf",
+        )
+        if res is None or cand.cost < res.cost:
+            res = cand
+    assert res is not None
 
     amp_hat, cx_hat, cy_hat, bg_hat = [float(v) for v in res.x]
     dof = max(int(np.sum(valid_px)) - 4, 1)
@@ -292,15 +348,23 @@ def compute_difference_image_centroid(
     sigma_amp = float(np.sqrt(max(cov[0, 0], 1e-18)))
     diff_snr = float(amp_hat / sigma_amp) if sigma_amp > 0.0 else 0.0
 
-    # 2x2 centroid covariance + realistic WCS/PRF systematic floor.
+    # 2x2 centroid covariance + TESS SPOC systematic floor (2.5" default).
     cov_xy = cov[1:3, 1:3] + (systematic_floor_pix ** 2) * np.eye(2)
     dx = cx_hat - float(target_col)
     dy = cy_hat - float(target_row)
     dr_vec = np.array([dx, dy], dtype=float)
     cov_xy_inv = np.linalg.pinv(cov_xy)
     mahal_sq = float(max(0.0, dr_vec @ cov_xy_inv @ dr_vec))
-    offset_sigma = float(np.sqrt(mahal_sq))
+    mahal_dist = float(np.sqrt(mahal_sq))
     p_value = float(np.exp(-0.5 * mahal_sq))
+    # Convert exact 2D chi2_2 survival p-value to equivalent two-sided 1D
+    # Gaussian sigma so threshold 3.0 truly corresponds to p = 0.0027 (<= 1% FPR).
+    if mahal_sq <= 0.0:
+        offset_sigma = 0.0
+    elif p_value > 1e-300:
+        offset_sigma = float(stats.norm.isf(0.5 * p_value))
+    else:
+        offset_sigma = mahal_dist
     offset_pix = float(np.hypot(dx, dy))
     offset_arcsec = float(offset_pix * pixel_scale_arcsec)
 
@@ -356,6 +420,7 @@ def compute_difference_image_centroid(
             "centroid_offset_pix": offset_pix,
             "centroid_offset_arcsec": offset_arcsec,
             "centroid_offset_sigma": offset_sigma,
+            "mahalanobis_distance": mahal_dist,
             "centroid_p_value": p_value,
             "diff_image_snr": diff_snr,
             "chi2_reduced": chi2_red,
@@ -462,18 +527,25 @@ def check_gaia_blend_budget(
     target_tmag: float,
     observed_depth_ppm: float,
     neighbors: Sequence[GaiaNeighbor],
-    aperture_radius_arcsec: float = 42.0,
+    aperture_radius_arcsec: float | None = None,
     prf_sigma_arcsec: float = DEFAULT_TESS_PRF_SIGMA_PIX * TESS_PIXEL_SCALE_ARCSEC,
     max_eb_depth: float = 1.0,
     target_source_id: int | None = None,
+    queried_cone_arcsec: float | None = None,
     cfg: config.VettingConfig | None = None,
 ) -> CheckResult:
     """Evaluate adaptive Gaia DR4 neighbor blend budget inside the TESS aperture."""
     cfg = cfg or config.VettingConfig()
+    is_bright = target_tmag < 8.0
     required_cone_arcsec = (
         cfg.gaia_neighbor_search_bright_arcsec
-        if target_tmag < 8.0
+        if is_bright
         else cfg.gaia_neighbor_search_arcsec
+    )
+    eff_aperture_arcsec = (
+        float(aperture_radius_arcsec)
+        if aperture_radius_arcsec is not None
+        else (84.0 if is_bright else 42.0)
     )
     delta_mag_limit = adaptive_blend_delta_mag(
         observed_depth_ppm=observed_depth_ppm,
@@ -483,7 +555,7 @@ def check_gaia_blend_budget(
     assessments, dilution_factor = assess_gaia_blends(
         observed_depth_ppm=observed_depth_ppm,
         neighbors=neighbors,
-        aperture_radius_arcsec=aperture_radius_arcsec,
+        aperture_radius_arcsec=eff_aperture_arcsec,
         prf_sigma_arcsec=prf_sigma_arcsec,
         max_eb_depth=max_eb_depth,
         target_source_id=target_source_id,
@@ -491,14 +563,29 @@ def check_gaia_blend_budget(
     capable = [a for a in assessments if a.capable_of_causing_dip]
     top = assessments[0] if assessments else None
 
+    cone_too_small = (
+        queried_cone_arcsec is not None
+        and float(queried_cone_arcsec) < required_cone_arcsec
+    )
+
     if not capable:
-        status: CheckStatus = "PASS"
-        score = 1.0
-        explanation = (
-            f"No resolved Gaia DR4 neighbor within {required_cone_arcsec:.0f}\" "
-            f"(Δm <= {delta_mag_limit:.2f}) can reproduce the {observed_depth_ppm:.0f} ppm dip "
-            f"(dilution={dilution_factor:.3f})."
-        )
+        if cone_too_small:
+            status: CheckStatus = "WARN"
+            score = 0.6
+            explanation = (
+                f"No capable Gaia DR4 blends found, but queried cone "
+                f"({queried_cone_arcsec:.0f}\") is narrower than required "
+                f"{required_cone_arcsec:.0f}\" for T={target_tmag:.2f}."
+            )
+        else:
+            status = "PASS"
+            score = 1.0
+            explanation = (
+                f"No resolved Gaia DR4 neighbor within {required_cone_arcsec:.0f}\" "
+                f"(aperture={eff_aperture_arcsec:.0f}\", Δm <= {delta_mag_limit:.2f}) "
+                f"can reproduce the {observed_depth_ppm:.0f} ppm dip "
+                f"(dilution={dilution_factor:.3f})."
+            )
     else:
         status = "WARN"
         score = 0.4 if dilution_factor <= 1.5 else 0.2
@@ -516,6 +603,10 @@ def check_gaia_blend_budget(
         score=score,
         metrics={
             "required_cone_arcsec": float(required_cone_arcsec),
+            "queried_cone_arcsec": (
+                float(queried_cone_arcsec) if queried_cone_arcsec is not None else None
+            ),
+            "aperture_radius_arcsec": eff_aperture_arcsec,
             "adaptive_delta_mag_limit": float(delta_mag_limit),
             "n_neighbors_checked": len(assessments),
             "n_capable_blends": len(capable),

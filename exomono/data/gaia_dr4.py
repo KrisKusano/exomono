@@ -25,6 +25,7 @@ import httpx
 import numpy as np
 from pydantic import BaseModel, Field
 
+from exomono.constants import BTJD_OFFSET
 from exomono.storage.cache_manager import CacheTier, TieredCacheManager
 
 GAIA_TAP_SYNC_URL = "https://gea.esac.esa.int/tap-server/tap/sync"
@@ -32,7 +33,6 @@ GAIA_DATALINK_URL = "https://gea.esac.esa.int/data-server/datalink/links"
 
 # Reference epochs (in Julian years, TCB): DR3 = J2016.0, DR4 = J2017.5.
 GAIA_DR4_REF_EPOCH_JYEAR = 2017.5
-BTJD_OFFSET = 2457000.0
 
 DEFAULT_DR4_TABLES = (
     "gaiadr4.gaia_source",
