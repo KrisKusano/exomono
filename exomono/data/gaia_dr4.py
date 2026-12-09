@@ -13,13 +13,16 @@ Supports:
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import math
-from typing import Any
+from typing import Any, Literal
 import xml.etree.ElementTree as ET
 
 from absl import logging
 from astropy.coordinates import angular_separation
+from astropy.table import Table
 from astropy.time import Time
 import httpx
 import numpy as np
@@ -30,6 +33,10 @@ from exomono.storage.cache_manager import CacheTier, TieredCacheManager
 
 GAIA_TAP_SYNC_URL = "https://gea.esac.esa.int/tap-server/tap/sync"
 GAIA_DATALINK_URL = "https://gea.esac.esa.int/data-server/datalink/links"
+MAST_INVOKE_URL = "https://mast.stsci.edu/api/v0/invoke"
+
+# Gaia DR3/DR4 epoch-table time origin: BJD_TCB - 2455197.5 (J2010.0).
+GAIA_EPOCH_J2010_JD = 2455197.5
 
 # Reference epochs (in Julian years, TCB): DR3 = J2016.0, DR4 = J2017.5.
 GAIA_DR4_REF_EPOCH_JYEAR = 2017.5
@@ -85,6 +92,40 @@ class DataLinkProduct(BaseModel):
     access_url: str
     content_type: str | None = None
     description: str | None = None
+
+
+class GaiaEpochAstrometry(BaseModel):
+    """Parsed Gaia DR4 epoch astrometry time series."""
+
+    source_id: int | None = None
+    t_jyear: list[float] = Field(default_factory=list)
+    t_btjd: list[float] = Field(default_factory=list)
+    scan_angle_psi_rad: list[float] = Field(default_factory=list)
+    al_pos_mas: list[float] = Field(default_factory=list)
+    al_err_mas: list[float] = Field(default_factory=list)
+    parallax_factor_al: list[float] = Field(default_factory=list)
+
+
+class GaiaEpochRV(BaseModel):
+    """Parsed Gaia DR4 epoch radial-velocity time series."""
+
+    source_id: int | None = None
+    t_jyear: list[float] = Field(default_factory=list)
+    t_btjd: list[float] = Field(default_factory=list)
+    rv_kms: list[float] = Field(default_factory=list)
+    rv_err_kms: list[float] = Field(default_factory=list)
+
+
+class GaiaEpochPhotometry(BaseModel):
+    """Parsed Gaia DR4 epoch photometry time series."""
+
+    source_id: int | None = None
+    band: str = "G"
+    t_jyear: list[float] = Field(default_factory=list)
+    t_btjd: list[float] = Field(default_factory=list)
+    g_mag: list[float] = Field(default_factory=list)
+    g_flux: list[float] = Field(default_factory=list)
+    g_flux_err: list[float] = Field(default_factory=list)
 
 
 def gaia_tcb_days_to_btjd(
@@ -377,6 +418,401 @@ class GaiaDR4Client:
         )
         resp.raise_for_status()
         return parse_datalink_votable(resp.text)
+
+    def fetch_epoch_product(
+        self,
+        source_id: int,
+        product_type: Literal["epoch_astrometry", "epoch_rv", "epoch_photometry"],
+        release: str = "Gaia DR4",
+        ref_epoch_jyear: float = GAIA_DR4_REF_EPOCH_JYEAR,
+        use_cache: bool = True,
+    ) -> GaiaEpochAstrometry | GaiaEpochRV | GaiaEpochPhotometry | None:
+        """Discover, download, cache, and parse a Gaia DataLink epoch product."""
+        safe_rel = release.lower().replace(" ", "_")
+        cache_key = f"gaia_{safe_rel}_{product_type}_{source_id}"
+        if use_cache and self._cache is not None:
+            cached = self._cache.get_path(cache_key)
+            if cached is not None:
+                return parse_datalink_epoch_table(
+                    cached.read_bytes(),
+                    product_type=product_type,
+                    source_id=source_id,
+                    ref_epoch_jyear=ref_epoch_jyear,
+                )
+
+        products = self.fetch_datalink_products(source_id=source_id, release=release)
+        target_token = product_type.lower()
+        upper_token = product_type.upper()
+        matched = [
+            p
+            for p in products
+            if target_token in p.semantics.lower()
+            or upper_token in p.access_url.upper()
+            or target_token in (p.description or "").lower()
+        ]
+        if not matched:
+            logging.info(
+                "No %s DataLink product found for %s %d.",
+                product_type,
+                release,
+                source_id,
+            )
+            return None
+
+        resp = self._http.get(matched[0].access_url)
+        resp.raise_for_status()
+        raw = resp.content
+        if self._cache is not None:
+            self._cache.put_bytes(
+                cache_key,
+                f"datalink/{safe_rel}_{source_id}_{product_type}.dat",
+                raw,
+                tier=CacheTier.TIER1_PINNED,
+            )
+        return parse_datalink_epoch_table(
+            raw,
+            product_type=product_type,
+            source_id=source_id,
+            ref_epoch_jyear=ref_epoch_jyear,
+        )
+
+
+def _extract_rows_from_table(content: bytes | str) -> list[dict[str, Any]]:
+    """Read VOTable XML, FITS, or CSV DataLink payload into normalized lower-key dicts."""
+    raw_bytes = content.encode("utf-8") if isinstance(content, str) else content
+    stripped = raw_bytes.lstrip()
+
+    # 1. FITS binary/ASCII table
+    if stripped.startswith(b"SIMPLE"):
+        tbl = Table.read(io.BytesIO(raw_bytes), format="fits")
+        return [
+            {str(col).lower(): row[col] for col in tbl.colnames}
+            for row in tbl
+        ]
+
+    # 2. VOTable XML
+    if stripped.startswith(b"<") and (b"VOTABLE" in stripped[:1024] or b"TABLEDATA" in stripped):
+        try:
+            tbl = Table.read(io.BytesIO(raw_bytes), format="votable")
+            return [
+                {str(col).lower(): row[col] for col in tbl.colnames}
+                for row in tbl
+            ]
+        except Exception:  # pylint: disable=broad-except
+            # Lightweight fallback XML parser for simple VOTable mocks
+            text = raw_bytes.decode("utf-8", errors="replace")
+            root = ET.fromstring(text)
+            ns = ""
+            if root.tag.startswith("{"):
+                ns = root.tag.split("}")[0] + "}"
+            fields = [
+                f.attrib.get("name", "").lower()
+                for f in root.findall(f".//{ns}TABLE/{ns}FIELD")
+            ]
+            out: list[dict[str, Any]] = []
+            for tr in root.findall(f".//{ns}TABLEDATA/{ns}TR"):
+                vals = [(td.text or "").strip() for td in tr.findall(f"{ns}TD")]
+                out.append(dict(zip(fields, vals)))
+            return out
+
+    # 3. CSV / TSV text
+    text = raw_bytes.decode("utf-8", errors="replace")
+    lines = [ln for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if not lines:
+        return []
+    delim = "\t" if "\t" in lines[0] and "," not in lines[0] else ","
+    reader = csv.DictReader(lines, delimiter=delim)
+    return [
+        {str(k).strip().lower(): v for k, v in row.items() if k is not None}
+        for row in reader
+    ]
+
+
+def _pick_float(row: dict[str, Any], candidates: tuple[str, ...]) -> float | None:
+    for key in candidates:
+        if key in row and row[key] is not None:
+            val = row[key]
+            if isinstance(val, str) and val.strip() in ("", "nan", "NaN", "null", "NULL"):
+                continue
+            try:
+                fval = float(val)
+                if math.isfinite(fval):
+                    return fval
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _convert_epoch_time(
+    row: dict[str, Any],
+    ref_epoch_jyear: float = GAIA_DR4_REF_EPOCH_JYEAR,
+    time_origin: Literal["auto", "gaia_j2010", "ref_epoch", "jd_tcb", "btjd"] = "auto",
+) -> tuple[float, float] | None:
+    """Return `(t_jyear, t_btjd)` from flexible Gaia DataLink time columns."""
+    t_btjd_direct = _pick_float(row, ("t_btjd", "btjd", "time_btjd"))
+    t_jyear_direct = _pick_float(row, ("t_jyear", "epoch_jyear", "jyear"))
+    if t_btjd_direct is not None and t_jyear_direct is not None:
+        return t_jyear_direct, t_btjd_direct
+
+    ref_tcb_jd = float(Time(ref_epoch_jyear, format="jyear", scale="tcb").jd)
+    if t_jyear_direct is not None:
+        days_since_ref = (t_jyear_direct - ref_epoch_jyear) * 365.25
+        return t_jyear_direct, gaia_tcb_days_to_btjd(days_since_ref, ref_epoch_jyear)
+    if t_btjd_direct is not None:
+        t_tcb_jd = float(Time(t_btjd_direct + BTJD_OFFSET, format="jd", scale="tdb").tcb.jd)
+        return ref_epoch_jyear + (t_tcb_jd - ref_tcb_jd) / 365.25, t_btjd_direct
+
+    t_val = _pick_float(
+        row,
+        (
+            "transit_time",
+            "g_transit_time",
+            "obs_time_tcb",
+            "obs_time",
+            "time_tcb",
+            "bjd_tcb",
+            "t_obs",
+            "time",
+            "epoch",
+        ),
+    )
+    if t_val is None:
+        return None
+
+    mode = time_origin
+    if mode == "auto":
+        if t_val > 2_400_000.0:
+            mode = "jd_tcb"
+        elif 1990.0 <= t_val <= 2050.0 and any(k in row for k in ("epoch", "obs_time")):
+            # Ambiguous 2015-2020 could be jyear or Gaia J2010 days (2015.5 days ~ 2015-07).
+            # Gaia J2010 days for 2014-2020 span 1600..3700; 2014..2020 jyear is <= 2025.
+            # Prefer gaia_j2010 when column is explicitly transit_time / g_transit_time.
+            if "transit_time" in row or "g_transit_time" in row:
+                mode = "gaia_j2010"
+            else:
+                mode = "jyear"  # type: ignore[assignment]
+        elif 1200.0 <= t_val <= 6000.0:
+            mode = "gaia_j2010"
+        else:
+            mode = "ref_epoch"
+
+    if mode == "jyear":
+        days_since_ref = (t_val - ref_epoch_jyear) * 365.25
+        return t_val, gaia_tcb_days_to_btjd(days_since_ref, ref_epoch_jyear)
+    if mode == "jd_tcb":
+        t_btjd = float(Time(t_val, format="jd", scale="tcb").tdb.jd - BTJD_OFFSET)
+        t_jyear = ref_epoch_jyear + (t_val - ref_tcb_jd) / 365.25
+        return t_jyear, t_btjd
+    if mode == "gaia_j2010":
+        jd_tcb = GAIA_EPOCH_J2010_JD + t_val
+        t_btjd = float(Time(jd_tcb, format="jd", scale="tcb").tdb.jd - BTJD_OFFSET)
+        t_jyear = ref_epoch_jyear + (jd_tcb - ref_tcb_jd) / 365.25
+        return t_jyear, t_btjd
+    if mode == "btjd":
+        t_tcb_jd = float(Time(t_val + BTJD_OFFSET, format="jd", scale="tdb").tcb.jd)
+        return ref_epoch_jyear + (t_tcb_jd - ref_tcb_jd) / 365.25, t_val
+
+    # ref_epoch: TCB days since ref_epoch_jyear
+    t_btjd = gaia_tcb_days_to_btjd(t_val, ref_epoch_jyear=ref_epoch_jyear)
+    t_jyear = ref_epoch_jyear + t_val / 365.25
+    return t_jyear, t_btjd
+
+
+def parse_datalink_epoch_table(
+    content: bytes | str,
+    product_type: Literal["epoch_astrometry", "epoch_rv", "epoch_photometry"],
+    source_id: int | None = None,
+    ref_epoch_jyear: float = GAIA_DR4_REF_EPOCH_JYEAR,
+    time_origin: Literal["auto", "gaia_j2010", "ref_epoch", "jd_tcb", "btjd"] = "auto",
+) -> GaiaEpochAstrometry | GaiaEpochRV | GaiaEpochPhotometry:
+    """Parse VOTable, FITS, or CSV Gaia DataLink epoch tables into typed models."""
+    rows = _extract_rows_from_table(content)
+
+    if product_type == "epoch_astrometry":
+        t_jy: list[float] = []
+        t_btjd: list[float] = []
+        psi_rad: list[float] = []
+        al_pos: list[float] = []
+        al_err: list[float] = []
+        plx_fac: list[float] = []
+        for r in rows:
+            conv = _convert_epoch_time(r, ref_epoch_jyear=ref_epoch_jyear, time_origin=time_origin)
+            if conv is None:
+                continue
+            psi = _pick_float(r, ("scan_angle_psi_rad", "scan_angle_rad", "psi_rad"))
+            if psi is None:
+                psi_deg = _pick_float(r, ("scan_position_angle", "scan_angle_deg", "scan_angle", "psi"))
+                psi = math.radians(psi_deg) if psi_deg is not None else None
+            pos = _pick_float(
+                r,
+                ("al_pos_mas", "centroid_pos_al", "al_pos", "al_residual_mas", "residual_al", "delta_al"),
+            )
+            err = _pick_float(
+                r,
+                ("al_err_mas", "centroid_pos_error_al", "al_err", "centroid_pos_al_error", "sigma_al"),
+            )
+            if psi is None or pos is None or err is None or err <= 0.0:
+                continue
+            pf = _pick_float(r, ("parallax_factor_al", "parallax_factor", "p_al"))
+            t_jy.append(conv[0])
+            t_btjd.append(conv[1])
+            psi_rad.append(psi)
+            al_pos.append(pos)
+            al_err.append(err)
+            plx_fac.append(pf if pf is not None else 0.0)
+        return GaiaEpochAstrometry(
+            source_id=source_id,
+            t_jyear=t_jy,
+            t_btjd=t_btjd,
+            scan_angle_psi_rad=psi_rad,
+            al_pos_mas=al_pos,
+            al_err_mas=al_err,
+            parallax_factor_al=plx_fac,
+        )
+
+    if product_type == "epoch_rv":
+        t_jy = []
+        t_btjd = []
+        rvs: list[float] = []
+        rv_errs: list[float] = []
+        for r in rows:
+            conv = _convert_epoch_time(r, ref_epoch_jyear=ref_epoch_jyear, time_origin=time_origin)
+            if conv is None:
+                continue
+            rv = _pick_float(r, ("rv_kms", "radial_velocity", "rv"))
+            rv_err = _pick_float(r, ("rv_err_kms", "radial_velocity_error", "rv_error", "rv_err"))
+            if rv is None or rv_err is None or rv_err <= 0.0:
+                continue
+            t_jy.append(conv[0])
+            t_btjd.append(conv[1])
+            rvs.append(rv)
+            rv_errs.append(rv_err)
+        return GaiaEpochRV(
+            source_id=source_id,
+            t_jyear=t_jy,
+            t_btjd=t_btjd,
+            rv_kms=rvs,
+            rv_err_kms=rv_errs,
+        )
+
+    if product_type == "epoch_photometry":
+        t_jy = []
+        t_btjd = []
+        mags: list[float] = []
+        fluxes: list[float] = []
+        flux_errs: list[float] = []
+        band_val = "G"
+        for r in rows:
+            if "band" in r and str(r["band"]).strip():
+                b = str(r["band"]).strip()
+                if b.upper() != "G" and band_val == "G":
+                    # Prefer G-band photometry when multi-band table is returned.
+                    continue
+                band_val = b
+            conv = _convert_epoch_time(r, ref_epoch_jyear=ref_epoch_jyear, time_origin=time_origin)
+            if conv is None:
+                continue
+            mag = _pick_float(r, ("g_mag", "g_transit_mag", "mag"))
+            flux = _pick_float(r, ("g_flux", "g_transit_flux", "flux"))
+            flux_err = _pick_float(
+                r, ("g_flux_err", "g_transit_flux_error", "flux_error", "flux_err")
+            )
+            if flux is None and mag is not None:
+                flux = 10.0 ** (-0.4 * mag)
+                flux_err = flux * 0.002 if flux_err is None else flux_err
+            if mag is None and flux is not None and flux > 0.0:
+                mag = -2.5 * math.log10(flux)
+            if mag is None or flux is None:
+                continue
+            t_jy.append(conv[0])
+            t_btjd.append(conv[1])
+            mags.append(mag)
+            fluxes.append(flux)
+            flux_errs.append(flux_err if flux_err is not None and flux_err > 0.0 else 1e-3 * abs(flux))
+        return GaiaEpochPhotometry(
+            source_id=source_id,
+            band=band_val,
+            t_jyear=t_jy,
+            t_btjd=t_btjd,
+            g_mag=mags,
+            g_flux=fluxes,
+            g_flux_err=flux_errs,
+        )
+
+    raise ValueError(f"Unsupported DataLink epoch product_type: {product_type}")
+
+
+def resolve_tic_id(
+    source_id: int | None,
+    ra_deg: float,
+    dec_deg: float,
+    target_gmag: float | None = None,
+    max_sep_arcsec: float = 5.0,
+    max_mag_diff: float = 2.5,
+    http_client: httpx.Client | None = None,
+    timeout_sec: float = 30.0,
+) -> int | None:
+    """Resolve a Gaia DR4 `source_id` / sky coordinate to a TESS Input Catalog (TIC) ID.
+
+    Queries MAST TIC (`Mast.Catalogs.Tic.Cone`) via HTTP POST, matching first on
+    exact Gaia source ID in the TIC `GAIA` column and falling back to the
+    nearest match within `max_sep_arcsec` passing magnitude sanity checks.
+    """
+    owns = http_client is None
+    client = http_client or httpx.Client(timeout=timeout_sec)
+    try:
+        req_payload = {
+            "service": "Mast.Catalogs.Tic.Cone",
+            "params": {
+                "ra": float(ra_deg),
+                "dec": float(dec_deg),
+                "radius": float(max(max_sep_arcsec, 5.0) / 3600.0),
+            },
+            "format": "json",
+            "pagesize": 50,
+            "page": 1,
+        }
+        resp = client.post(
+            MAST_INVOKE_URL,
+            data={"request": json.dumps(req_payload)},
+        )
+        resp.raise_for_status()
+        rows = resp.json().get("data", [])
+        if not rows:
+            return None
+
+        # 1. Exact Gaia ID match (note TIC stores DR2/DR3 Gaia IDs as strings/ints).
+        if source_id is not None:
+            sid_str = str(int(source_id))
+            for r in rows:
+                gaia_col = str(r.get("GAIA") or "").strip()
+                if gaia_col == sid_str and r.get("ID") is not None:
+                    return int(r["ID"])
+
+        # 2. Nearest positional match within max_sep_arcsec + magnitude sanity check.
+        best_tic: int | None = None
+        best_sep = float("inf")
+        for r in rows:
+            if r.get("ID") is None or r.get("ra") is None or r.get("dec") is None:
+                continue
+            sep = angular_separation_arcsec(
+                ra_deg, dec_deg, float(r["ra"]), float(r["dec"])
+            )
+            if sep > max_sep_arcsec:
+                continue
+            if target_gmag is not None:
+                cand_mag = r.get("GAIAmag")
+                if cand_mag is None:
+                    cand_mag = r.get("Tmag")
+                if cand_mag is not None and abs(float(cand_mag) - target_gmag) > max_mag_diff:
+                    continue
+            if sep < best_sep:
+                best_sep = sep
+                best_tic = int(r["ID"])
+        return best_tic
+    finally:
+        if owns:
+            client.close()
 
 
 def parse_datalink_votable(xml_text: str) -> list[DataLinkProduct]:

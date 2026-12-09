@@ -44,8 +44,10 @@ py_library(
     srcs = ["archives.py"],
     deps = [
         ":init",
+        "//exomono:constants",
         "@pypi//absl_py",
         "@pypi//httpx",
+        "@pypi//numpy",
         "@pypi//pydantic",
     ],
 )
@@ -83,6 +85,7 @@ py_test(
         ":archives",
         "@pypi//absl_py",
         "@pypi//httpx",
+        "@pypi//numpy",
     ],
 )
 

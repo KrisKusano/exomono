@@ -41,6 +41,17 @@ class ArchivesTest(absltest.TestCase):
         self.assertEqual(matches[1].name, "Ceres")
         self.assertTrue(matches[1].in_background_annulus)
 
+        # Sexagesimal SkyBoT format returned by ssp.imcce.fr
+        sexa = (
+            "# Num | Name | RA(h) | DE(deg) | Class | Mv | Err(arcsec) | d(arcsec)\n"
+            "177387 | 2004 BA74 | 06 00 00.000 | +23 30 00.000 | MB>Inner | 12.6 | 0.04 | 148.650\n"
+        )
+        m_sexa = archives.parse_skybot_text(sexa, aperture_radius_arcsec=60.0)
+        self.assertLen(m_sexa, 1)
+        self.assertAlmostEqual(m_sexa[0].ra_deg, 90.0, places=4)
+        self.assertAlmostEqual(m_sexa[0].dec_deg, 23.5, places=4)
+        self.assertTrue(m_sexa[0].in_background_annulus)
+
     def test_check_novelty_classifies_known_planet(self):
         def handler(request: httpx.Request) -> httpx.Response:
             url = str(request.url)
@@ -57,6 +68,79 @@ class ArchivesTest(absltest.TestCase):
             report = client.check_novelty(298663873, 114.249, 56.649)
         self.assertEqual(report.status, "KNOWN_PLANET")
         self.assertLen(report.confirmed_planets, 1)
+
+    def test_query_vizier_cone_and_exofop_ctois_and_binnenfeld26(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "tapvizier" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "metadata": [{"name": "TIC"}, {"name": "Per"}],
+                        "data": [[298663873, 12.5]],
+                    },
+                )
+            if "exofop.ipac.caltech.edu" in url:
+                return httpx.Response(
+                    200,
+                    json={
+                        "ctois": [{"ctoi": "298663873.01", "period": 260.8, "depth": 4500.0}],
+                    },
+                )
+            return httpx.Response(200, json={})
+
+        http = httpx.Client(transport=httpx.MockTransport(handler))
+        with archives.ArchiveClient(http_client=http) as client:
+            viz_rows = client.query_vizier_cone(
+                archives.VIZIER_CATALOGS["tess_eb_prsa2022"],
+                ra_deg=277.94,
+                dec_deg=56.65,
+            )
+            self.assertLen(viz_rows, 1)
+            self.assertEqual(viz_rows[0]["TIC"], 298663873)
+
+            ctois = client.query_exofop_ctois(298663873)
+            self.assertLen(ctois, 1)
+            self.assertEqual(ctois[0]["ctoi"], "298663873.01")
+
+            b26 = client.query_binnenfeld26_matches(
+                tic_id=298663873,
+                local_table=[
+                    {"tic_id": 298663873, "source_id": 2151078741786155008, "period": 260.8}
+                ],
+            )
+            self.assertLen(b26, 1)
+
+    def test_fetch_archival_lightcurve_saturation_guard_and_ztf_parse(self):
+        ztf_csv = (
+            "mjd,mag,magerr\n"
+            "58500.0,15.0,0.01\n"
+            "58505.0,15.0,0.01\n"
+            "58510.0,15.05,0.01\n"
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, text=ztf_csv)
+
+        http = httpx.Client(transport=httpx.MockTransport(handler))
+        with archives.ArchiveClient(http_client=http) as client:
+            # Bright T=9.0 star saturates ZTF (>13.0 mag required) -> empty arrays
+            t_sat, f_sat, e_sat = client.fetch_archival_lightcurve(
+                "ZTF", ra_deg=277.94, dec_deg=56.65, target_mag=9.0
+            )
+            self.assertEqual(t_sat.size, 0)
+            self.assertEqual(f_sat.size, 0)
+            self.assertEqual(e_sat.size, 0)
+
+            # Faint T=15.0 star fetches and normalizes ZTF photometry
+            t_ok, f_ok, e_ok = client.fetch_archival_lightcurve(
+                "ZTF", ra_deg=277.94, dec_deg=56.65, target_mag=15.0
+            )
+            self.assertEqual(t_ok.size, 3)
+            self.assertAlmostEqual(float(t_ok[0]), 58500.0 + 2400000.5 - 2457000.0, places=3)
+            self.assertAlmostEqual(float(f_ok[0]), 1.0, places=3)
+            self.assertLess(float(f_ok[2]), 1.0)
+            self.assertGreater(float(e_ok[0]), 0.0)
 
 
 if __name__ == "__main__":

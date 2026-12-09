@@ -7,6 +7,18 @@ single source of truth without pulling in heavy optional C/Cython packages.
 
 from __future__ import annotations
 
+import math
+
+# Physical & astronomical constants (IAU 2015 Resolution B3 / CODATA 2018).
+G_SI = 6.67430e-11
+M_SUN_KG = 1.98847e30
+R_SUN_M = 6.957e8
+M_JUP_KG = 1.89813e27
+R_JUP_M = 7.1492e7  # IAU 2015 nominal equatorial Jupiter radius
+RHO_SUN_CGS = (3.0 * M_SUN_KG * 1e3) / (4.0 * math.pi * (R_SUN_M * 100.0) ** 3)
+SECONDS_PER_DAY = 86400.0
+HOURS_PER_DAY = 24.0
+
 # TESS Barycentric Julian Date (BTJD = BJD_TDB - 2457000.0).
 BTJD_OFFSET = 2457000.0
 
