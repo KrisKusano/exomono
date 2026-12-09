@@ -1,0 +1,66 @@
+{
+  "created_utc": "2026-12-09T05:19:29.901924+00:00",
+  "discovered_accel_tables": [
+    "gaiadr4.nss_acceleration_astro",
+    "gaiadr4.nss_acceleration_astro_supp"
+  ],
+  "hits": [
+    {
+      "accel_significance": 769.2172,
+      "aggregate_vetting_status": "WARN",
+      "candidate_id": "modec_tic236062374_s15_t1731.69",
+      "depth_ppm": 1708.3370390882383,
+      "dossier_html_path": "artifacts\\campaigns\\pilot_c\\pilot_c_dossiers\\modec_tic236062374_s15_t1731.69_dossier.html",
+      "duration_hours": 25.7,
+      "hgca_chi2": null,
+      "priority_score": 11.380014698369608,
+      "sector": 15,
+      "skeptic_disposition": "HOLD_NEED_DATA",
+      "snr_red": 18.138009878611193,
+      "source_id": 1858638408644566400,
+      "t0_btjd": 1731.6901799774002,
+      "tic_id": 236062374
+    }
+  ],
+  "n_accel_candidates_ranked": 3,
+  "n_dip_hits": 1,
+  "n_lightcurves_scanned": 4,
+  "n_resolved_tic": 4,
+  "n_survivors": 1,
+  "ranked_top_candidates": [
+    {
+      "accel_significance": 1751.2522,
+      "dec_deg": -17.947451375357634,
+      "hgca_chi2": null,
+      "n_tess_sectors": 5,
+      "priority_score": 11.981456119862166,
+      "ra_deg": 24.773065477772967,
+      "source_id": 5140693571158946048,
+      "tic_id": null,
+      "tmag": null
+    },
+    {
+      "accel_significance": 769.2172,
+      "dec_deg": 30.039590373361193,
+      "hgca_chi2": null,
+      "n_tess_sectors": 6,
+      "priority_score": 11.380014698369608,
+      "ra_deg": 312.9709092526165,
+      "source_id": 1858638408644566400,
+      "tic_id": 236062374,
+      "tmag": null
+    },
+    {
+      "accel_significance": 82.82511696339462,
+      "dec_deg": 20.03528362007,
+      "hgca_chi2": 6860.0,
+      "n_tess_sectors": 2,
+      "priority_score": 7.4338178226383205,
+      "ra_deg": 0.02102818168,
+      "source_id": 2846308881856186240,
+      "tic_id": 380152794,
+      "tmag": null
+    }
+  ],
+  "warnings": []
+}

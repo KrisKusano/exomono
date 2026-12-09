@@ -1,0 +1,16 @@
+{
+  "created_utc": "2026-12-09T04:50:36.035958+00:00",
+  "hits": [],
+  "is_live_gaia_query": true,
+  "n_dip_hits": 0,
+  "n_lightcurves_scanned": 0,
+  "n_orbits_passing_prob": 3,
+  "n_orbits_queried": 5,
+  "n_resolved_tic": 3,
+  "n_survivors": 0,
+  "warnings": [
+    "TESS fetch failed for TIC 71860569: Request failed.  If this problem persists, please notify archive[at]stsci.edu.'",
+    "TESS fetch failed for TIC 142305475: Request failed.  If this problem persists, please notify archive[at]stsci.edu.'",
+    "TESS fetch failed for TIC 387479533: Request failed.  If this problem persists, please notify archive[at]stsci.edu.'"
+  ]
+}

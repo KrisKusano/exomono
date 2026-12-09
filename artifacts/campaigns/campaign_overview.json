@@ -1,0 +1,39 @@
+{
+  "campaign": "all",
+  "offline": false,
+  "output_dir": "artifacts\\campaigns",
+  "pilot_a": {
+    "n_dip_hits": 0,
+    "n_lightcurves_scanned": 0,
+    "n_orbits_passing_prob": 3,
+    "n_orbits_queried": 5,
+    "n_resolved_tic": 3,
+    "n_survivors": 0,
+    "summary_json": "artifacts\\campaigns\\pilot_a\\pilot_a_summary.json"
+  },
+  "pilot_b": {
+    "calibrated_min_snr_blind": 11.089162002499332,
+    "completeness_png": "artifacts\\campaigns\\pilot_b\\pilot_b_completeness.png",
+    "empirical_far_inverted_per_star": 1.0,
+    "empirical_far_scrambled_per_star": 0.0,
+    "n_ccd_coincident_filtered": 0,
+    "n_ffi_lightcurves_scanned": 10,
+    "n_lightcurves_audited_engineering": 3,
+    "n_raw_dip_events": 11,
+    "n_survivors": 5,
+    "n_targets_selected": 3,
+    "selection_warnings": []
+  },
+  "pilot_c": {
+    "discovered_accel_tables": [
+      "gaiadr4.nss_acceleration_astro",
+      "gaiadr4.nss_acceleration_astro_supp"
+    ],
+    "n_accel_candidates_ranked": 3,
+    "n_dip_hits": 1,
+    "n_lightcurves_scanned": 4,
+    "n_resolved_tic": 4,
+    "n_survivors": 1,
+    "summary_json": "artifacts\\campaigns\\pilot_c\\pilot_c_summary.json"
+  }
+}

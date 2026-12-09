@@ -1,0 +1,25 @@
+=== ExoFOP-TESS Candidate Submission Summary ===
+Candidate ID:      modeb_tic359584313_s14_t1683.64
+TIC ID:            TIC 359584313
+Gaia DR4 ID:       N/A
+Coordinates (ICRS): RA=279.727195 deg, Dec=59.295436 deg
+Discovery Mode:    mode_b_blind (Sector 14)
+Proposed Disp.:    PC / CTOI Candidate (pending RV mass confirmation) [ExoMono Status: WARN]
+
+--- Transit Ephemeris & Morphology ---
+T0 (BTJD):         1683.64030
+Duration (T14, h): 6.850
+Observed Depth:    533.1 ppm
+Implied Radius:    0.20 R_Jup (dilution factor=1.000)
+Period Posterior:  P50=83.0 d [37.6, 161.6] d
+
+--- Pixel, Blend, Gaia DR4 & FPP Vetting ---
+DIA Centroid Offset: N/A sigma
+Gaia Blend Budget:   0 capable neighbor(s), dilution=1.000
+Gaia Astrometry:     RUWE=N/A
+Gaia Epoch-RV Mmax:  N/A M_Jup (50th pct)
+Statistical Tier:    FPP_INDICATIVE (FPP_50=0.0639, NFPP_50=0.0000; RV required for CONFIRMED)
+
+--- Follow-up Notes ---
+Chromaticity Check:  Sloan g'=572 ppm (planet) vs 178 ppm (EB); z'=525 ppm (planet) vs 646 ppm (EB)
+Predicted Windows:   []
