@@ -1,0 +1,289 @@
+"""Unit tests for physical transit modeling, period posteriors, and host vetting."""
+
+from __future__ import annotations
+
+import math
+
+from absl.testing import absltest
+import numpy as np
+
+from exomono import config
+from exomono.constants import R_JUP_M, R_SUN_M, RHO_SUN_CGS
+from exomono.vet import physics
+
+
+def _exact_uniform_occulted_flux(z: float, k: float) -> float:
+    """Exact analytic Mandel & Agol (2002) uniform-disk (u1=u2=0) flux."""
+    if z >= 1.0 + k:
+        return 1.0
+    if k >= 1.0 and z <= k - 1.0:
+        return 0.0
+    if z <= 1.0 - k:
+        return 1.0 - k * k
+    kap0 = math.acos(max(-1.0, min(1.0, (k * k + z * z - 1.0) / (2.0 * k * z))))
+    kap1 = math.acos(max(-1.0, min(1.0, (1.0 - k * k + z * z) / (2.0 * z))))
+    lam_e = (1.0 / math.pi) * (
+        k * k * kap0 + kap1 - 0.5 * math.sqrt(max(0.0, 4.0 * z * z - (1.0 + z * z - k * k) ** 2))
+    )
+    return 1.0 - lam_e
+
+
+class PhysicsVetTest(absltest.TestCase):
+
+    def test_mandel_agol_quad_matches_exact_analytic_limits(self):
+        for k in (0.05, 0.12, 0.25):
+            for z in np.linspace(0.0, 1.0 + k + 0.05, 25):
+                f_num = physics.mandel_agol_quad_flux(float(z), k, u1=0.0, u2=0.0)
+                f_exact = _exact_uniform_occulted_flux(float(z), k)
+                self.assertAlmostEqual(f_num, f_exact, delta=1e-7)
+
+        # Limb-darkened central transit (z=0): analytic integral of r * I(r) on [0, k].
+        k = 0.1
+        u1, u2 = 0.4, 0.25
+        norm = 1.0 - u1 / 3.0 - u2 / 6.0
+        mu_k = math.sqrt(1.0 - k * k)
+        c0, c1, c2 = 1.0 - u1 - u2, u1 + 2.0 * u2, -u2
+        blocked = 2.0 * (
+            0.5 * c0 * (1.0 - mu_k**2)
+            + (c1 / 3.0) * (1.0 - mu_k**3)
+            + 0.25 * c2 * (1.0 - mu_k**4)
+        )
+        expected_z0 = 1.0 - blocked / norm
+        self.assertAlmostEqual(
+            physics.mandel_agol_quad_flux(0.0, k, u1=u1, u2=u2),
+            expected_z0,
+            delta=1e-9,
+        )
+
+    def test_earth_sun_and_toi2180b_period_formulas(self):
+        # 1. Earth-Sun round-trip: T14 = 13.10 h, rho_star = rho_sun -> P = 365.3 d +/- 1%.
+        p_earth = physics.estimate_period_from_duration(
+            t14_hours=13.10,
+            rho_star_cgs=RHO_SUN_CGS,
+            k=0.00916,
+            b=0.0,
+        )
+        self.assertAlmostEqual(p_earth, 365.3, delta=0.01 * 365.3)
+
+        # 2. TOI-2180 b (Dalba et al. 2022): rho_star = 0.254 * rho_sun, k = 0.063, T14 = 24.0 h.
+        # Circular estimate ~487 d; with RV e = 0.37, omega_p = -0.733 rad -> P = 260.8 d.
+        rho_toi2180 = 0.254 * RHO_SUN_CGS
+        p_circ = physics.estimate_period_from_duration(
+            t14_hours=24.0,
+            rho_star_cgs=rho_toi2180,
+            k=0.063,
+            b=0.0,
+        )
+        self.assertAlmostEqual(p_circ, 487.0, delta=10.0)
+
+        p_ecc = physics.estimate_period_from_duration(
+            t14_hours=24.0,
+            rho_star_cgs=rho_toi2180,
+            k=0.063,
+            b=0.0,
+            e=0.37,
+            omega_rad=-0.733,
+        )
+        self.assertAlmostEqual(p_ecc, 260.8, delta=3.0)
+
+    def test_morphology_fit_cool_giant_thresholds_dilution_and_grazing(self):
+        rng = np.random.default_rng(7)
+        t = np.arange(1828.0, 1833.0, 0.5 / 24.0)
+        cfg = config.VettingConfig()
+
+        # Helper to simulate a quadratic Mandel-Agol transit.
+        def _sim_lc(k_true: float, b_true: float, dur_hr: float, dil: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
+            dur_d = dur_hr / 24.0
+            chord = math.sqrt(max(1e-6, (1.0 + k_true) ** 2 - b_true**2))
+            z = np.sqrt(b_true**2 + ((t - 1830.5) / (0.5 * dur_d) * chord) ** 2)
+            f_clean = 1.0 - (1.0 - physics.mandel_agol_quad_flux(z, k_true, 0.35, 0.25)) / dil
+            err = np.full_like(t, 2e-4)
+            return f_clean + rng.normal(0.0, 2e-4, size=t.size), err
+
+        # Case A: Clean ~1.0 R_J planet around 1.0 R_sun star (k ~ 0.1027).
+        f_pass, err = _sim_lc(0.1027, 0.25, 18.0)
+        res_pass = physics.fit_transit_morphology(
+            t, f_pass, err, t0_init=1830.5, duration_init_hr=18.0, depth_init_ppm=10500.0,
+            host_radius_rsun=1.0, host_radius_err_rsun=0.03, cfg=cfg,
+        )
+        self.assertEqual(res_pass.status, "PASS")
+        self.assertAlmostEqual(res_pass.metrics["rp_rjup"], 1.0, delta=0.15)
+        self.assertIn("dilution_factor", res_pass.metrics)
+        self.assertIn("rp_err_rjup", res_pass.metrics)
+
+        # Case B: Cool giant > 1.5 R_J -> WARN (P > 50 d).
+        f_warn, err = _sim_lc(0.17, 0.2, 18.0)  # ~1.65 R_J
+        res_warn = physics.fit_transit_morphology(
+            t, f_warn, err, t0_init=1830.5, duration_init_hr=18.0, depth_init_ppm=30000.0,
+            host_radius_rsun=1.0, estimated_period_days=120.0, is_monotransit=False, cfg=cfg,
+        )
+        self.assertEqual(res_warn.status, "WARN")
+        self.assertGreater(res_warn.metrics["rp_rjup"], 1.5)
+        self.assertLessEqual(res_warn.metrics["rp_rjup"], 2.0)
+
+        # Case C: Companion > 2.0 R_J (with dilution_factor=1.5 inflating k_true) -> FAIL.
+        f_fail, err = _sim_lc(0.24, 0.2, 18.0, dil=1.5)  # ~2.33 R_J undiluted
+        res_fail = physics.fit_transit_morphology(
+            t, f_fail, err, t0_init=1830.5, duration_init_hr=18.0, depth_init_ppm=40000.0,
+            host_radius_rsun=1.0, dilution_factor=1.5, is_monotransit=True, cfg=cfg,
+        )
+        self.assertEqual(res_fail.status, "FAIL")
+        self.assertGreater(res_fail.metrics["rp_rjup"], 2.0)
+        self.assertAlmostEqual(res_fail.metrics["dilution_factor"], 1.5)
+
+        # Case D: Grazing V-shape (b = 0.96 > 1 - k) -> WARN, never FAIL for V-shape alone.
+        f_graz, err = _sim_lc(0.08, 0.96, 10.0)
+        res_graz = physics.fit_transit_morphology(
+            t, f_graz, err, t0_init=1830.5, duration_init_hr=10.0, depth_init_ppm=4000.0,
+            host_radius_rsun=1.0, cfg=cfg,
+        )
+        self.assertEqual(res_graz.status, "WARN")
+        self.assertTrue(res_graz.metrics["v_shaped"])
+
+    def test_period_posterior_window_exclusion_and_snr_preservation(self):
+        # Simulate TOI-2180 b-like TESS CVZ coverage (Year 2 CVZ + Year 3/4 coverage
+        # excluding P < 205 d and P in [295, 500] d, while leaving the ~261 d gap open).
+        t_segs = [
+            np.arange(1683.0, 2036.0, 1.0 / 48.0),  # Year 2 CVZ (Sectors 14-26, transit at 1830.7652)
+            np.arange(2105.0, 2345.0, 1.0 / 48.0),  # excludes 275-514 d (including P_circ ~ 487 d)
+        ]
+        t_obs = np.concatenate(t_segs)
+        post, chk = physics.compute_period_posterior(
+            t14_hours=24.0,
+            t14_err_hours=0.5,
+            depth_ppm=4500.0,
+            k=0.063,
+            b_est=0.2,
+            rho_star_cgs=0.254 * RHO_SUN_CGS,
+            rho_star_err_cgs=0.03 * RHO_SUN_CGS,
+            observed_times_btjd=t_obs,
+            local_noise_ppm=300.0,
+            t0_btjd=1830.7652,
+            p_min_days=50.0,
+            p_max_days=510.0,
+            n_grid=250,
+            n_ecc_draws=300,
+        )
+        self.assertEqual(chk.name, "period_posterior_window")
+        self.assertGreater(post.excluded_period_frac, 0.5)
+        # Circular peak ~487 d is excluded; posterior concentrates around ~261 d!
+        g_arr = np.asarray(post.period_grid_days)
+        pdf_arr = np.asarray(post.posterior_pdf)
+        self.assertLess(pdf_arr[int(np.argmin(np.abs(g_arr - 487.0)))], 1e-4)
+        self.assertAlmostEqual(post.p50_days, 261.0, delta=35.0)
+        self.assertAlmostEqual(post.map_period_days, 261.0, delta=30.0)
+
+        # Low-SNR / partial-coverage test: a noisy window (SNR_exp < 5) must NOT hard-zero P.
+        t_noisy = np.concatenate([
+            np.arange(1816.0, 1843.0, 1.0 / 48.0),
+            np.arange(1920.0, 1950.0, 1.0 / 48.0),
+        ])
+        post_low_snr, _ = physics.compute_period_posterior(
+            t14_hours=12.0,
+            t14_err_hours=0.5,
+            depth_ppm=600.0,
+            k=0.025,
+            b_est=0.2,
+            rho_star_cgs=RHO_SUN_CGS,
+            rho_star_err_cgs=0.1 * RHO_SUN_CGS,
+            observed_times_btjd=t_noisy,
+            local_noise_ppm=1500.0,  # single-cadence noise 1500 ppm -> expected SNR ~ 2
+            t0_btjd=1830.0,
+            p_min_days=80.0,
+            p_max_days=300.0,
+            n_grid=80,
+            n_ecc_draws=100,
+        )
+        self.assertAlmostEqual(post_low_snr.excluded_period_frac, 0.0, places=3)
+
+        # Cross-check against independent analytical Kipping (2018) log-normal duration
+        # marginalization (without window exclusion) within < 1 sigma.
+        p_grid = np.geomspace(50.0, 1500.0, 200)
+        t_single = np.arange(1820.0, 1845.0, 1.0 / 48.0)
+        post_unmasked, _ = physics.compute_period_posterior(
+            t14_hours=13.10,
+            t14_err_hours=0.4,
+            depth_ppm=1000.0,
+            k=0.03,
+            b_est=0.0,
+            rho_star_cgs=RHO_SUN_CGS,
+            rho_star_err_cgs=0.05 * RHO_SUN_CGS,
+            observed_times_btjd=t_single,
+            t0_btjd=1830.0,
+            p_min_days=50.0,
+            p_max_days=1500.0,
+            n_grid=200,
+            n_ecc_draws=300,
+        )
+        # Independent reference: Kipping (2018) P^-8/3 prior * circular/eccentric duration likelihood
+        rng_ref = np.random.default_rng(123)
+        ref_w = np.zeros_like(p_grid)
+        for i, pd in enumerate(p_grid):
+            e_r = rng_ref.beta(1.12 if pd > 382.0 else 0.867, 3.09 if pd > 382.0 else 3.03, size=400)
+            w_r = rng_ref.uniform(0.0, 2.0 * math.pi, size=400)
+            t14_r = physics.transit_duration_hours_exact(pd, RHO_SUN_CGS, 0.03, 0.0, e_r, w_r)
+            lik = np.exp(-0.5 * ((t14_r - 13.10) / 0.5) ** 2)
+            boost = (1.0 + e_r * np.sin(w_r)) / (1.0 - e_r**2)
+            ref_w[i] = float(np.mean(lik * boost)) * (pd ** (-8.0 / 3.0))
+        ref_cdf = np.cumsum(0.5 * (ref_w[:-1] + ref_w[1:]) * np.diff(p_grid))
+        ref_cdf = np.concatenate([[0.0], ref_cdf / ref_cdf[-1]])
+        ref_p50 = float(np.interp(0.50, ref_cdf, p_grid))
+        sigma_post = 0.5 * (post_unmasked.p84_days - post_unmasked.p16_days)
+        self.assertLess(abs(post_unmasked.p50_days - ref_p50), sigma_post)
+
+    def test_rho_star_secondary_eclipse_and_host_classification(self):
+        r_rho_ok = physics.check_rho_star_consistency(1.5, 1.4, 0.15)
+        self.assertEqual(r_rho_ok.status, "PASS")
+
+        r_rho_bad = physics.check_rho_star_consistency(100.0, 1.4, 0.15)
+        self.assertEqual(r_rho_bad.status, "FAIL")
+
+        # Secondary eclipse: inject a secondary dip at t0 + 0.5 * P inside coverage.
+        t = np.arange(1800.0, 1920.0, 1.0 / 48.0)
+        f = np.ones_like(t)
+        # Primary at 1810.0, P ~ 100 d -> secondary (e=0) at 1860.0.
+        in_prim = np.abs(t - 1810.0) <= 0.25
+        in_sec = np.abs(t - 1860.0) <= 0.25
+        f[in_prim] -= 0.01
+        f[in_sec] -= 0.002  # 2000 ppm secondary eclipse!
+        rng = np.random.default_rng(11)
+        f += rng.normal(0.0, 2e-4, size=t.size)
+
+        # Narrow period posterior around 100 d.
+        p_grid = np.linspace(98.0, 102.0, 25)
+        pdf = np.exp(-0.5 * ((p_grid - 100.0) / 0.5) ** 2)
+        pdf /= np.trapezoid(pdf, p_grid)
+        cdf = np.concatenate([[0.0], np.cumsum(0.5 * (pdf[:-1] + pdf[1:]) * np.diff(p_grid))])
+        cdf /= cdf[-1]
+        post = physics.PeriodPosteriorResult(
+            period_grid_days=p_grid.tolist(),
+            posterior_pdf=pdf.tolist(),
+            posterior_cdf=cdf.tolist(),
+            p16_days=99.5,
+            p50_days=100.0,
+            p84_days=100.5,
+            map_period_days=100.0,
+        )
+        res_sec = physics.check_secondary_eclipse(
+            time_btjd=t,
+            flux=f,
+            t0_btjd=1810.0,
+            t14_hours=12.0,
+            primary_depth_ppm=10000.0,
+            period_posterior=post,
+            flux_err=np.full_like(t, 2e-4),
+        )
+        self.assertEqual(res_sec.status, "FAIL")
+        self.assertGreater(res_sec.metrics["max_secondary_snr"], 6.0)
+
+        # Host classification: RGB log g = 2.8 -> FAIL by default, WARN if allow_evolved=True.
+        self.assertEqual(physics.check_host_classification(logg=4.4, teff_k=5770.0).status, "PASS")
+        self.assertEqual(physics.check_host_classification(logg=2.8, teff_k=4600.0).status, "FAIL")
+        self.assertEqual(
+            physics.check_host_classification(logg=2.8, teff_k=4600.0, allow_evolved=True).status,
+            "WARN",
+        )
+
+
+if __name__ == "__main__":
+    absltest.main()
