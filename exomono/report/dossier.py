@@ -16,7 +16,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from pydantic import BaseModel, Field
 
-from exomono.constants import TESS_PIXEL_SCALE_ARCSEC
+from exomono.constants import FLAG_DESAT, M_JUP_KG, M_SUN_KG, TESS_PIXEL_SCALE_ARCSEC
 from exomono.data.gaia_dr4 import GaiaNeighbor, adaptive_blend_delta_mag
 from exomono.detect.duotransit import PeriodAlias
 from exomono.vet.physics import PeriodPosteriorResult, mandel_agol_quad_flux
@@ -140,12 +140,15 @@ def compute_chromaticity_predictions(
     host_teff_k: float = 5778.0,
     companion_teff_k: float = 3600.0,
     blend_flux_fraction_tess: float = 0.25,
+    impact_parameter_b: float = 0.3,
     bands: Sequence[str] = ("g'", "r'", "i'", "z'", "T"),
 ) -> list[ChromaticityPrediction]:
     """Predict Sloan g', r', i', z' + TESS T transit depths for planet vs blended EB.
 
     Under hypothesis (a) achromatic planetary transit, chromatic depth changes
-    only via wavelength-dependent limb darkening (~1-6% across g'->z').
+    via wavelength-dependent quadratic limb darkening evaluated directly with
+    `mandel_agol_quad_flux(b, k, u1, u2)` (making low-b central transits slightly
+    deeper in bluer bands like g' and shallower in z').
     Under hypothesis (b) a blended/cooler stellar EB (`companion_teff_k`) whose
     flux contributes `blend_flux_fraction_tess` in the TESS bandpass, the
     contaminating flux ratio varies strongly with wavelength via Planck ratios
@@ -162,16 +165,19 @@ def compute_chromaticity_predictions(
         / max(_planck_b_lambda(BANDPASS_EFFECTIVE_NM["T"], host_teff_k), 1e-30),
     )
 
+    k_ref = math.sqrt(max(d_tess * 1e-6, 1e-7))
+    b_ref = min(max(abs(float(impact_parameter_b)), 0.0), 0.90)
+    b_arr = np.array([b_ref], dtype=float)
     u1_t, u2_t = _quad_ld_band_coeffs(BANDPASS_EFFECTIVE_NM["T"], host_teff_k)
-    ld_norm_tess = 1.0 - u1_t / 3.0 - u2_t / 6.0
+    ld_depth_tess = 1.0 - float(mandel_agol_quad_flux(b_arr, k=k_ref, u1=u1_t, u2=u2_t)[0])
 
     preds: list[ChromaticityPrediction] = []
     for band in bands:
         lam_nm = BANDPASS_EFFECTIVE_NM.get(band, 700.0)
         u1, u2 = _quad_ld_band_coeffs(lam_nm, host_teff_k)
-        ld_norm = 1.0 - u1 / 3.0 - u2 / 6.0
+        ld_depth_band = 1.0 - float(mandel_agol_quad_flux(b_arr, k=k_ref, u1=u1, u2=u2)[0])
         # Planet depth normalized to match observed depth_ppm in TESS T
-        d_planet = d_tess * (ld_norm / max(ld_norm_tess, 1e-6))
+        d_planet = d_tess * (ld_depth_band / max(ld_depth_tess, 1e-12))
 
         # Blended cooler EB flux ratio F_c(lambda) / F_host(lambda)
         b_ratio = _planck_b_lambda(lam_nm, companion_teff_k) / max(
@@ -219,12 +225,12 @@ def compute_companion_mass_limit_curve(
     )
 
     # Astrometric photocentre a0 ~ plx * (Mc/M*) * (M* * P_yr^2)^(1/3)
-    # Sensitivity degrades roughly as (P / baseline)^2 for P > gaia_baseline_days
+    # Sensitivity degrades roughly as (P / baseline)^1.5 for P > gaia_baseline_days
     p_yr = grid / 365.25
     degradation = np.where(grid > gaia_baseline_days, (grid / gaia_baseline_days) ** 1.5, 1.0)
     a0_eff = max(float(astro_upper_a0_mas), 0.01) * degradation
     mc_msun = (a0_eff / plx) * (m_star ** (2.0 / 3.0)) / (p_yr ** (2.0 / 3.0))
-    astro_limits = mc_msun * 1047.3486  # M_sun / M_Jup
+    astro_limits = mc_msun * (M_SUN_KG / M_JUP_KG)
 
     combined = np.minimum(rv_limits, astro_limits)
     return MassLimitCurve(
@@ -320,9 +326,9 @@ def render_four_panel_png(
             ax_lc.plot(t_w[order], m_w[order], color="#d62728", lw=2.0, label="Mandel-Agol")
             res = f_w - m_w
         else:
-            # Analytic Mandel-Agol fallback curve for display
+            # Analytic Mandel-Agol fallback curve for display (z = 1 + k at +/- 0.5*T14)
             k_approx = math.sqrt(max(float(depth_ppm) * 1e-6, 1e-7))
-            z_grid = np.abs(t_arr[m] - t0_btjd) / (0.5 * dur_days)
+            z_grid = (1.0 + k_approx) * np.abs(t_arr[m] - t0_btjd) / (0.5 * dur_days)
             m_w = mandel_agol_quad_flux(z_grid, k=k_approx, u1=0.35, u2=0.25)
             order = np.argsort(t_w)
             ax_lc.plot(t_w[order], m_w[order], color="#d62728", lw=2.0, label="Mandel-Agol")
@@ -331,29 +337,47 @@ def render_four_panel_png(
         ax_res.axhline(0.0, color="#666666", lw=0.9, ls="--")
         ax_res.scatter(t_w, res * 1e3, s=9, color="#1f4e79", alpha=0.75)
 
+        desat_dts: list[float] = []
         if quality is not None and len(quality) == len(t_arr):
             q_w = np.asarray(quality, dtype=np.int64)[m]
-            bad_q = q_w != 0
-            if np.any(bad_q):
-                for t_q in t_w[bad_q]:
-                    ax_lc.axvline(float(t_q), color="#ff7f0e", alpha=0.35, lw=1.0)
+            is_desat = (q_w & FLAG_DESAT) != 0
+            for dt_d in t_w[is_desat]:
+                desat_dts.append(float(dt_d))
+            other_bad = (q_w != 0) & (~is_desat)
+            if np.any(other_bad):
+                plotted_q = False
+                for t_q in t_w[other_bad]:
+                    ax_lc.axvline(
+                        float(t_q),
+                        color="#95a5a6",
+                        alpha=0.35,
+                        lw=1.0,
+                        label="Quality Flag" if not plotted_q else None,
+                    )
+                    plotted_q = True
         if momentum_dump_times:
-            plotted_desat = False
             for t_d in momentum_dump_times:
                 dt = float(t_d) - t0_btjd
                 if abs(dt) <= win:
-                    ax_lc.axvline(
-                        dt,
-                        color="#e67e22",
-                        ls=":",
-                        lw=1.5,
-                        label="Desat (Bit 6)" if not plotted_desat else None,
-                    )
-                    plotted_desat = True
+                    desat_dts.append(dt)
+        # Deduplicate Desat timestamps within 0.005 days
+        unique_desat: list[float] = []
+        for dt in sorted(desat_dts):
+            if not unique_desat or abs(dt - unique_desat[-1]) > 0.005:
+                unique_desat.append(dt)
+        for idx_d, dt in enumerate(unique_desat):
+            ax_lc.axvline(
+                dt,
+                color="#e67e22",
+                ls=":",
+                lw=1.5,
+                label="Desat (Bit 6)" if idx_d == 0 else None,
+            )
     else:
         t_w = np.linspace(-1.5 * dur_days, 1.5 * dur_days, 200)
         k_approx = math.sqrt(max(float(depth_ppm) * 1e-6, 1e-7))
-        m_w = mandel_agol_quad_flux(np.abs(t_w) / (0.5 * dur_days), k=k_approx, u1=0.35, u2=0.25)
+        z_grid = (1.0 + k_approx) * np.abs(t_w) / (0.5 * dur_days)
+        m_w = mandel_agol_quad_flux(z_grid, k=k_approx, u1=0.35, u2=0.25)
         ax_lc.plot(t_w, m_w, color="#d62728", lw=2.0, label="Analytic Transit")
         ax_lc.text(
             0.03,
@@ -456,7 +480,7 @@ def render_four_panel_png(
     ax_img.set_title("2. Difference Image (OOT - IN) & Gaia DR4 Blends", fontsize=10, fontweight="bold")
     ax_img.set_xlabel("Detector Col (px)")
     ax_img.set_ylabel("Detector Row (px)")
-    ax_img.legend(loc="upper right", fontsize=7.2, framealpha=0.8)
+    ax_img.legend(loc="lower right", fontsize=7.0, framealpha=0.82)
 
     # ---- Panel 3: Single-transit period posterior p(P|D) ----
     ax_per = fig.add_subplot(gs[1, 0])
@@ -553,7 +577,10 @@ def render_four_panel_png(
     return out
 
 
-_DOSSIER_HTML_TEMPLATE = jinja2.Template(
+_HTML_ENV = jinja2.Environment(autoescape=True)
+
+
+_DOSSIER_HTML_TEMPLATE = _HTML_ENV.from_string(
     """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -771,7 +798,7 @@ def build_candidate_dossier(
     )
 
 
-_TRIAGE_INDEX_TEMPLATE = jinja2.Template(
+_TRIAGE_INDEX_TEMPLATE = _HTML_ENV.from_string(
     """<!DOCTYPE html>
 <html lang="en">
 <head>

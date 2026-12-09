@@ -40,7 +40,7 @@ class TemplatesTest(absltest.TestCase):
                     name="gaia_blend_budget",
                     status="PASS",
                     score=0.95,
-                    metrics={"n_capable_neighbors": 0, "dilution_factor": 1.004},
+                    metrics={"n_capable_blends": 2, "dilution_factor": 1.004},
                     explanation="Clear.",
                 ),
                 CheckResult(
@@ -81,12 +81,15 @@ class TemplatesTest(absltest.TestCase):
         self.assertIn("1978.12340", out)
         self.assertIn("FPP_INDICATIVE", out)
         self.assertIn("0.31 sigma", out)
+        self.assertIn("2 capable neighbor(s)", out)
         self.assertIn("RV required for CONFIRMED", out)
 
     def test_render_rnaas_note_contains_latex_and_metrics(self):
         out = render_rnaas_note(self._sample_dossier())
         self.assertIn(r"\documentclass[modern]{aastex631}", out)
         self.assertIn(r"\begin{abstract}", out)
+        self.assertIn("tic298663873\\_s20", out)
+        self.assertIn("mode\\_b\\_blind", out)
         self.assertIn("TIC 298663873", out)
         self.assertIn("0.72", out)
         self.assertIn("0.0042", out)

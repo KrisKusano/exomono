@@ -175,6 +175,8 @@ def _dossier_from_json_file(json_path: Path) -> dossier_mod.DossierData:
         period_p16_days=raw.get("period_p16_days"),
         period_p50_days=raw.get("period_p50_days"),
         period_p84_days=raw.get("period_p84_days"),
+        duotransit_aliases_days=raw.get("duotransit_aliases_days", []),
+        predicted_followup_windows=raw.get("predicted_followup_windows", []),
     )
 
 

@@ -13,7 +13,9 @@ from exomono.data.gaia_dr4 import GaiaNeighbor
 from exomono.vet.physics import compute_period_posterior, mandel_agol_quad_flux
 from exomono.vet.schema import CheckResult
 from exomono.report.dossier import (
+    BANDPASS_EFFECTIVE_NM,
     DossierData,
+    _quad_ld_band_coeffs,
     build_candidate_dossier,
     build_triage_index_html,
     compute_chromaticity_predictions,
@@ -29,15 +31,33 @@ class DossierTest(absltest.TestCase):
             host_teff_k=5800.0,
             companion_teff_k=3500.0,
             blend_flux_fraction_tess=0.30,
+            impact_parameter_b=0.3,
         )
         by_band = {p.band_name: p for p in preds}
         self.assertEqual(set(by_band.keys()), {"g'", "r'", "i'", "z'", "T"})
 
-        # Planet depth varies by < 10% across g' -> z' (limb darkening only)
+        # Non-circular check against Mandel-Agol (2002) central transit physics:
+        # At b=0.3 (central), stronger limb darkening in g' yields DEEPER planet transit in g'
+        # than in TESS T, and shallower in z' (g' > T > z').
+        self.assertGreater(by_band["g'"].planet_depth_ppm, by_band["T"].planet_depth_ppm)
+        self.assertGreater(by_band["T"].planet_depth_ppm, by_band["z'"].planet_depth_ppm)
+        k_ref = float(np.sqrt(4000.0 * 1e-6))
+        u1_g, u2_g = _quad_ld_band_coeffs(BANDPASS_EFFECTIVE_NM["g'"], 5800.0)
+        u1_t, u2_t = _quad_ld_band_coeffs(BANDPASS_EFFECTIVE_NM["T"], 5800.0)
+        expected_ratio = (1.0 - float(mandel_agol_quad_flux(np.array([0.3]), k_ref, u1_g, u2_g)[0])) / (
+            1.0 - float(mandel_agol_quad_flux(np.array([0.3]), k_ref, u1_t, u2_t)[0])
+        )
+        self.assertAlmostEqual(
+            by_band["g'"].planet_depth_ppm / by_band["T"].planet_depth_ppm,
+            expected_ratio,
+            places=6,
+        )
+
+        # Planet depth varies smoothly (~5-10%) across g' -> z' (limb darkening only)
         pl_span_pct = abs(
             by_band["z'"].planet_rel_change_pct - by_band["g'"].planet_rel_change_pct
         )
-        self.assertLess(pl_span_pct, 10.0)
+        self.assertLess(pl_span_pct, 12.0)
 
         # Blended cooler EB shifts strongly redward from g' to z' (> 25% span)
         eb_span_pct = abs(by_band["z'"].eb_rel_change_pct - by_band["g'"].eb_rel_change_pct)
@@ -207,6 +227,40 @@ class DossierTest(absltest.TestCase):
         idx_html = idx_path.read_text(encoding="utf-8")
         # WARN candidate must rank before FAIL candidate even though FAIL has higher snr_red
         self.assertLess(idx_html.index("cand1_dossier.html"), idx_html.index("cand2_fail_dossier.html"))
+
+    def test_html_xss_autoescaping_for_dossier_and_triage_index(self):
+        tmpdir = Path(self.create_tempdir().full_path)
+        xss_cand = "cand_<script>alert(1)</script>"
+        d_xss = DossierData(
+            candidate_id=xss_cand,
+            tic_id=111222,
+            t0_btjd=1900.0,
+            duration_hours=10.0,
+            depth_ppm=2000.0,
+            checks=[
+                CheckResult(
+                    name="host_classification",
+                    status="WARN",
+                    score=0.5,
+                    metrics={"logg": 3.8},
+                    explanation='Unsafe <img src=x onerror="alert(2)"> text.',
+                )
+            ],
+            aggregate_status="WARN",
+        )
+        # Note: Windows filenames cannot contain '<' or '>' so render into safe filename?
+        # Wait: build_candidate_dossier uses f"{candidate_id}_dossier.html", so pass XSS inside explanation
+        # for filesystem write and verify XSS candidate_id in build_triage_index_html!
+        d_safe_name = d_xss.model_copy(update={"candidate_id": "cand_xss_expl"})
+        res = build_candidate_dossier(d_safe_name, tmpdir)
+        html_text = Path(res.html_path).read_text(encoding="utf-8")
+        self.assertNotIn("<img src=x", html_text)
+        self.assertIn("&lt;img src=x", html_text)
+
+        idx_path = build_triage_index_html([(d_xss, "cand_xss_expl_dossier.html")], tmpdir / "index.html")
+        idx_html = idx_path.read_text(encoding="utf-8")
+        self.assertNotIn("<script>alert(1)</script>", idx_html)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", idx_html)
 
 
 if __name__ == "__main__":
