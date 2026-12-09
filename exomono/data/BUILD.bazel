@@ -12,6 +12,7 @@ py_library(
     srcs = ["gaia_dr4.py"],
     deps = [
         ":init",
+        "//exomono:constants",
         "//exomono/storage:cache_manager",
         "@pypi//absl_py",
         "@pypi//astropy",
@@ -26,6 +27,7 @@ py_library(
     srcs = ["tess.py"],
     deps = [
         ":init",
+        "//exomono:constants",
         "//exomono/storage:cache_manager",
         "@pypi//absl_py",
         "@pypi//lightkurve",

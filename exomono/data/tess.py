@@ -22,13 +22,19 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
 
+from exomono.constants import (
+    FLAG_ARGABRIGHTENING,
+    FLAG_DESAT,
+    FLAG_MANUAL_EXCLUDE,
+    FLAG_STRAYLIGHT,
+)
 from exomono.storage.cache_manager import CacheTier, TieredCacheManager
 
-# Verified SPOC quality flag constants imported directly from lightkurve.
-FLAG_ARGABRIGHTENING = int(TessQualityFlags.Argabrightening)  # Bit 5 = 16
-FLAG_DESAT = int(TessQualityFlags.Desat)  # Bit 6 = 32 (momentum dump)
-FLAG_MANUAL_EXCLUDE = int(TessQualityFlags.ManualExclude)  # Bit 8 = 128
-FLAG_STRAYLIGHT = int(TessQualityFlags.Straylight)  # Bit 12 = 2048
+# Runtime sanity check against lightkurve.utils.TessQualityFlags.
+assert FLAG_ARGABRIGHTENING == int(TessQualityFlags.Argabrightening)
+assert FLAG_DESAT == int(TessQualityFlags.Desat)
+assert FLAG_MANUAL_EXCLUDE == int(TessQualityFlags.ManualExclude)
+assert FLAG_STRAYLIGHT == int(TessQualityFlags.Straylight)
 FLAG_DEFAULT_BITMASK = int(TessQualityFlags.DEFAULT_BITMASK)
 
 

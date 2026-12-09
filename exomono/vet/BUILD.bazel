@@ -1,0 +1,74 @@
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+
+package(default_visibility = ["//visibility:public"])
+
+py_library(
+    name = "init",
+    srcs = ["__init__.py"],
+)
+
+py_library(
+    name = "schema",
+    srcs = ["schema.py"],
+    deps = [
+        ":init",
+        "@pypi//pydantic",
+    ],
+)
+
+py_library(
+    name = "instrumental",
+    srcs = ["instrumental.py"],
+    deps = [
+        ":init",
+        ":schema",
+        "//exomono:config",
+        "//exomono:constants",
+        "//exomono/data:archives",
+        "@pypi//numpy",
+        "@pypi//pydantic",
+    ],
+)
+
+py_library(
+    name = "pixel_vet",
+    srcs = ["pixel_vet.py"],
+    deps = [
+        ":init",
+        ":schema",
+        "//exomono:config",
+        "//exomono:constants",
+        "//exomono/data:gaia_dr4",
+        "@pypi//numpy",
+        "@pypi//pydantic",
+        "@pypi//scipy",
+    ],
+)
+
+py_test(
+    name = "instrumental_test",
+    size = "small",
+    srcs = ["instrumental_test.py"],
+    deps = [
+        ":instrumental",
+        ":schema",
+        "//exomono:config",
+        "//exomono:constants",
+        "//exomono/data:archives",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)
+
+py_test(
+    name = "pixel_vet_test",
+    size = "medium",
+    srcs = ["pixel_vet_test.py"],
+    deps = [
+        ":pixel_vet",
+        "//exomono:config",
+        "//exomono/data:gaia_dr4",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)
