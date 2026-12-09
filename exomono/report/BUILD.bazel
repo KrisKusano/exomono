@@ -1,0 +1,87 @@
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+
+package(default_visibility = ["//visibility:public"])
+
+py_library(
+    name = "init",
+    srcs = ["__init__.py"],
+)
+
+py_library(
+    name = "dossier",
+    srcs = ["dossier.py"],
+    deps = [
+        ":init",
+        "//exomono:constants",
+        "//exomono/data:gaia_dr4",
+        "//exomono/detect:duotransit",
+        "//exomono/vet:physics",
+        "//exomono/vet:schema",
+        "@pypi//jinja2",
+        "@pypi//matplotlib",
+        "@pypi//numpy",
+        "@pypi//pydantic",
+    ],
+)
+
+py_library(
+    name = "templates",
+    srcs = ["templates.py"],
+    deps = [
+        ":dossier",
+        ":init",
+        "//exomono/vet:schema",
+    ],
+)
+
+py_library(
+    name = "preregister",
+    srcs = ["preregister.py"],
+    deps = [
+        ":dossier",
+        ":init",
+        "//exomono/storage:db",
+        "@pypi//httpx",
+        "@pypi//pydantic",
+    ],
+)
+
+py_test(
+    name = "dossier_test",
+    size = "medium",
+    srcs = ["dossier_test.py"],
+    deps = [
+        ":dossier",
+        "//exomono:constants",
+        "//exomono/data:gaia_dr4",
+        "//exomono/vet:physics",
+        "//exomono/vet:schema",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+        "@pypi//pillow",
+    ],
+)
+
+py_test(
+    name = "templates_test",
+    size = "small",
+    srcs = ["templates_test.py"],
+    deps = [
+        ":dossier",
+        ":templates",
+        "//exomono/vet:schema",
+        "@pypi//absl_py",
+    ],
+)
+
+py_test(
+    name = "preregister_test",
+    size = "small",
+    srcs = ["preregister_test.py"],
+    deps = [
+        ":preregister",
+        "//exomono/storage:db",
+        "@pypi//absl_py",
+        "@pypi//httpx",
+    ],
+)

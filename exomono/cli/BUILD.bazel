@@ -116,3 +116,67 @@ py_test(
         "@pypi//numpy",
     ],
 )
+
+py_library(
+    name = "build_dossier_lib",
+    srcs = ["build_dossier.py"],
+    deps = [
+        ":init",
+        "//exomono:config",
+        "//exomono/report:dossier",
+        "//exomono/report:templates",
+        "//exomono/storage:db",
+        "//exomono/vet:schema",
+        "@pypi//absl_py",
+    ],
+)
+
+py_binary(
+    name = "build_dossier",
+    srcs = ["build_dossier.py"],
+    deps = [":build_dossier_lib"],
+)
+
+py_test(
+    name = "build_dossier_test",
+    size = "medium",
+    srcs = ["build_dossier_test.py"],
+    deps = [
+        ":build_dossier_lib",
+        "//exomono/storage:db",
+        "//exomono/vet:schema",
+        "@pypi//absl_py",
+        "@pypi//pillow",
+    ],
+)
+
+py_library(
+    name = "preregister_lib",
+    srcs = ["preregister.py"],
+    deps = [
+        ":init",
+        "//exomono:config",
+        "//exomono/report:preregister",
+        "//exomono/storage:db",
+        "@pypi//absl_py",
+    ],
+)
+
+py_binary(
+    name = "preregister",
+    srcs = ["preregister.py"],
+    deps = [":preregister_lib"],
+)
+
+py_test(
+    name = "preregister_test",
+    size = "small",
+    srcs = ["preregister_test.py"],
+    deps = [
+        ":preregister_lib",
+        "//exomono:config",
+        "//exomono/report:preregister",
+        "//exomono/storage:db",
+        "@pypi//absl_py",
+    ],
+)
