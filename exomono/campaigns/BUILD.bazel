@@ -1,0 +1,169 @@
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
+
+package(default_visibility = ["//visibility:public"])
+
+py_library(
+    name = "init",
+    srcs = ["__init__.py"],
+)
+
+py_library(
+    name = "pipeline_steps",
+    srcs = ["pipeline_steps.py"],
+    deps = [
+        ":init",
+        "//exomono:config",
+        "//exomono:constants",
+        "//exomono/data:archives",
+        "//exomono/data:gaia_dr4",
+        "//exomono/data:tess",
+        "//exomono/report:dossier",
+        "//exomono/report:templates",
+        "//exomono/storage:db",
+        "//exomono/vet:fpp",
+        "//exomono/vet:gaia_vet",
+        "//exomono/vet:instrumental",
+        "//exomono/vet:novelty",
+        "//exomono/vet:physics",
+        "//exomono/vet:pixel_vet",
+        "//exomono/vet:schema",
+        "@pypi//absl_py",
+        "@pypi//httpx",
+        "@pypi//lightkurve",
+        "@pypi//numpy",
+        "@pypi//pydantic",
+    ],
+)
+
+py_library(
+    name = "pilot_a",
+    srcs = ["pilot_a.py"],
+    deps = [
+        ":init",
+        ":pipeline_steps",
+        "//exomono:config",
+        "//exomono/agent:protocol",
+        "//exomono/agent:skeptic",
+        "//exomono/data:archives",
+        "//exomono/data:gaia_dr4",
+        "//exomono/data:tess",
+        "//exomono/detect:astrometry_predict",
+        "//exomono/detect:detrend",
+        "//exomono/detect:matched_filter",
+        "//exomono/report:dossier",
+        "//exomono/storage:cache_manager",
+        "//exomono/storage:db",
+        "//exomono/vet:schema",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+        "@pypi//pydantic",
+        "@pypi//scipy",
+    ],
+)
+
+py_library(
+    name = "pilot_b",
+    srcs = ["pilot_b.py"],
+    deps = [
+        ":init",
+        ":pipeline_steps",
+        "//exomono:config",
+        "//exomono:constants",
+        "//exomono/agent:protocol",
+        "//exomono/agent:skeptic",
+        "//exomono/data:archives",
+        "//exomono/data:gaia_dr4",
+        "//exomono/data:tess",
+        "//exomono/detect:detrend",
+        "//exomono/detect:matched_filter",
+        "//exomono/report:dossier",
+        "//exomono/storage:cache_manager",
+        "//exomono/storage:db",
+        "//exomono/vet:instrumental",
+        "//exomono/vet:schema",
+        "@pypi//httpx",
+        "@pypi//matplotlib",
+        "@pypi//numpy",
+        "@pypi//pandas",
+        "@pypi//pydantic",
+        "@pypi//s3fs",
+    ],
+)
+
+py_library(
+    name = "pilot_c",
+    srcs = ["pilot_c.py"],
+    deps = [
+        ":init",
+        ":pipeline_steps",
+        "//exomono:config",
+        "//exomono/agent:protocol",
+        "//exomono/agent:skeptic",
+        "//exomono/data:archives",
+        "//exomono/data:gaia_dr4",
+        "//exomono/data:tess",
+        "//exomono/detect:astrometry_predict",
+        "//exomono/detect:detrend",
+        "//exomono/detect:matched_filter",
+        "//exomono/report:dossier",
+        "//exomono/storage:cache_manager",
+        "//exomono/storage:db",
+        "//exomono/vet:schema",
+        "@pypi//httpx",
+        "@pypi//numpy",
+        "@pypi//pydantic",
+    ],
+)
+
+py_test(
+    name = "pilot_a_test",
+    size = "medium",
+    srcs = ["pilot_a_test.py"],
+    deps = [
+        ":pilot_a",
+        ":pipeline_steps",
+        "//exomono:config",
+        "//exomono/data:gaia_dr4",
+        "//exomono/data:tess",
+        "//exomono/detect:astrometry_predict",
+        "//exomono/detect:matched_filter",
+        "//exomono/report:dossier",
+        "//exomono/vet:physics",
+        "@pypi//absl_py",
+        "@pypi//httpx",
+        "@pypi//numpy",
+    ],
+)
+
+py_test(
+    name = "pilot_b_test",
+    size = "medium",
+    srcs = ["pilot_b_test.py"],
+    deps = [
+        ":pilot_b",
+        "//exomono:config",
+        "//exomono/data:tess",
+        "//exomono/detect:matched_filter",
+        "@pypi//absl_py",
+        "@pypi//httpx",
+        "@pypi//numpy",
+        "@pypi//pillow",
+    ],
+)
+
+py_test(
+    name = "pilot_c_test",
+    size = "medium",
+    srcs = ["pilot_c_test.py"],
+    deps = [
+        ":pilot_c",
+        "//exomono:config",
+        "//exomono/data:gaia_dr4",
+        "//exomono/data:tess",
+        "//exomono/detect:astrometry_predict",
+        "//exomono/detect:matched_filter",
+        "@pypi//absl_py",
+        "@pypi//httpx",
+        "@pypi//numpy",
+    ],
+)

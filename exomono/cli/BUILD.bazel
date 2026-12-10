@@ -180,3 +180,37 @@ py_test(
         "@pypi//absl_py",
     ],
 )
+
+py_library(
+    name = "run_campaign_lib",
+    srcs = ["run_campaign.py"],
+    deps = [
+        ":init",
+        "//exomono:config",
+        "//exomono/campaigns:pilot_a",
+        "//exomono/campaigns:pilot_b",
+        "//exomono/campaigns:pilot_c",
+        "//exomono/data:tess",
+        "//exomono/storage:cache_manager",
+        "//exomono/storage:db",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)
+
+py_binary(
+    name = "run_campaign",
+    srcs = ["run_campaign.py"],
+    deps = [":run_campaign_lib"],
+)
+
+py_test(
+    name = "run_campaign_test",
+    size = "medium",
+    srcs = ["run_campaign_test.py"],
+    deps = [
+        ":run_campaign_lib",
+        "//exomono:config",
+        "@pypi//absl_py",
+    ],
+)

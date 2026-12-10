@@ -72,7 +72,10 @@ py_test(
     srcs = ["tess_test.py"],
     deps = [
         ":tess",
+        "//exomono/storage:cache_manager",
+        "//exomono/storage:db",
         "@pypi//absl_py",
+        "@pypi//astropy",
         "@pypi//numpy",
     ],
 )

@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>ExoMono Dossier — modea_tic24296335_s3_t1393.29</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 20px auto; max-width: 1180px; color: #1b2430; background: #f8fafc; line-height: 1.45; }
+    .header { display: flex; justify-content: space-between; align-items: center; background: #ffffff; border: 1px solid #dbe2ea; border-radius: 8px; padding: 14px 20px; margin-bottom: 16px; }
+    .badge { padding: 4px 12px; border-radius: 999px; font-weight: 700; font-size: 0.9rem; color: #fff; }
+    .badge-PASS { background: #198754; }
+    .badge-WARN { background: #d97706; }
+    .badge-FAIL { background: #dc2626; }
+    .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 16px; }
+    .card { background: #fff; border: 1px solid #dbe2ea; border-radius: 8px; padding: 10px 14px; }
+    .card h4 { margin: 0 0 4px 0; font-size: 0.78rem; text-transform: uppercase; color: #5b6978; }
+    .card p { margin: 0; font-weight: 600; font-size: 1.02rem; }
+    .panel-box { background: #fff; border: 1px solid #dbe2ea; border-radius: 8px; padding: 12px; margin-bottom: 16px; text-align: center; }
+    .panel-box img { max-width: 100%; height: auto; border-radius: 4px; }
+    table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid #dbe2ea; margin-bottom: 18px; font-size: 0.88rem; }
+    th, td { border-bottom: 1px solid #e5eaf0; padding: 7px 10px; text-align: left; vertical-align: top; }
+    th { background: #f1f5f9; font-weight: 600; }
+    code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 0.82rem; background: #f1f5f9; padding: 1px 4px; border-radius: 3px; }
+    .caveats { background: #fffbeb; border: 1px solid #fcd34d; border-radius: 8px; padding: 12px 16px; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <h1 style="margin:0;font-size:1.35rem;">modea_tic24296335_s3_t1393.29 (TIC 24296335)</h1>
+      <div style="font-size:0.86rem;color:#52606d;">
+        Mode: <code>mode_a_gaia</code> | Sector 3 | Gaia DR4: <code>2476024839141383040</code> | RA/Dec: 16.21535, -7.29486
+      </div>
+    </div>
+    <span class="badge badge-FAIL">FAIL</span>
+  </div>
+
+  <div class="grid">
+    <div class="card"><h4>Transit Ephemeris</h4><p>T0=1393.2914 BTJD</p><small>T14=20.60 h, Depth=1488 ppm</small></div>
+    <div class="card"><h4>Period Posterior</h4><p>1213.7 d</p><small>[484.0, 2230.8] d</small></div>
+    <div class="card"><h4>Host Star</h4><p>Teff=3948 K</p><small>logg=4.62, R=0.64 Rsun, M=0.62 Msun</small></div>
+    <div class="card"><h4>Follow-up Windows</h4><p>1 window(s)</p><small>[1877.34, 3624.08]</small></div>
+  </div>
+
+  
+  <div class="panel-box">
+    <img src="modea_tic24296335_s3_t1393.29_4panel.png" alt="4-Panel Diagnostic Figure for modea_tic24296335_s3_t1393.29" />
+  </div>
+  
+
+  <h2>Vetting Gauntlet Results (Exact Metric Citations)</h2>
+  <table>
+    <thead><tr><th>Check Name</th><th>Status</th><th>Score</th><th>Flat Metrics (<code>metrics.&lt;check_name&gt;.&lt;key&gt;</code>)</th><th>Explanation</th></tr></thead>
+    <tbody>
+      
+      <tr>
+        <td><code>quality_and_pointing</code></td>
+        <td><span class="badge badge-PASS">PASS</span></td>
+        <td>1.000</td>
+        <td>
+          
+          <div><code>metrics.quality_and_pointing.nearest_desat_hours</code> = <code>None</code></div>
+          
+          <div><code>metrics.quality_and_pointing.severe_quality_frac</code> = <code>0.0</code></div>
+          
+          <div><code>metrics.quality_and_pointing.straylight_frac</code> = <code>0.0</code></div>
+          
+          <div><code>metrics.quality_and_pointing.min_orbit_edge_days</code> = <code>0.8168340176557649</code></div>
+          
+          <div><code>metrics.quality_and_pointing.sap_bkg_zscore</code> = <code>-1.3550371402599044</code></div>
+          
+          <div><code>metrics.quality_and_pointing.pointing_zscore</code> = <code>0.7801837057572089</code></div>
+          
+          <div><code>metrics.quality_and_pointing.pointing_source</code> = <code>pos_corr</code></div>
+          
+        </td>
+        <td>Quality flags, momentum dumps, orbit edges, background, and pointing are clean.</td>
+      </tr>
+      
+      <tr>
+        <td><code>saturated_star_guard</code></td>
+        <td><span class="badge badge-PASS">PASS</span></td>
+        <td>1.000</td>
+        <td>
+          
+          <div><code>metrics.saturated_star_guard.tmag</code> = <code>12.8755</code></div>
+          
+          <div><code>metrics.saturated_star_guard.saturation_tmag</code> = <code>7.5</code></div>
+          
+          <div><code>metrics.saturated_star_guard.is_saturated</code> = <code>False</code></div>
+          
+        </td>
+        <td>Host is unsaturated (T=12.88 &gt; 7.5).</td>
+      </tr>
+      
+      <tr>
+        <td><code>asteroid_crossing</code></td>
+        <td><span class="badge badge-PASS">PASS</span></td>
+        <td>1.000</td>
+        <td>
+          
+          <div><code>metrics.asteroid_crossing.n_aperture_matches</code> = <code>0</code></div>
+          
+          <div><code>metrics.asteroid_crossing.n_background_matches</code> = <code>0</code></div>
+          
+          <div><code>metrics.asteroid_crossing.brightest_vmag</code> = <code>None</code></div>
+          
+          <div><code>metrics.asteroid_crossing.closest_sep_arcsec</code> = <code>None</code></div>
+          
+          <div><code>metrics.asteroid_crossing.closest_name</code> = <code>None</code></div>
+          
+        </td>
+        <td>No Solar System objects found within 180&#34; (aperture + background annulus) at BTJD 1393.291.</td>
+      </tr>
+      
+      <tr>
+        <td><code>gaia_blend_budget</code></td>
+        <td><span class="badge badge-WARN">WARN</span></td>
+        <td>0.400</td>
+        <td>
+          
+          <div><code>metrics.gaia_blend_budget.required_cone_arcsec</code> = <code>150.0</code></div>
+          
+          <div><code>metrics.gaia_blend_budget.queried_cone_arcsec</code> = <code>150.0</code></div>
+          
+          <div><code>metrics.gaia_blend_budget.aperture_radius_arcsec</code> = <code>42.0</code></div>
+          
+          <div><code>metrics.gaia_blend_budget.adaptive_delta_mag_limit</code> = <code>7.568643440725665</code></div>
+          
+          <div><code>metrics.gaia_blend_budget.n_neighbors_checked</code> = <code>16</code></div>
+          
+          <div><code>metrics.gaia_blend_budget.n_capable_blends</code> = <code>1</code></div>
+          
+          <div><code>metrics.gaia_blend_budget.dilution_factor</code> = <code>1.0060105060436182</code></div>
+          
+          <div><code>metrics.gaia_blend_budget.top_neighbor_source_id</code> = <code>2476028167740453760</code></div>
+          
+          <div><code>metrics.gaia_blend_budget.top_neighbor_sep_arcsec</code> = <code>15.246404550584405</code></div>
+          
+          <div><code>metrics.gaia_blend_budget.top_neighbor_max_depth_ppm</code> = <code>5069.215576694066</code></div>
+          
+        </td>
+        <td>1 Gaia DR4 neighbor(s) could reproduce the 1488 ppm dip (strongest: source 2476028167740453760 at 15.2&#34;, Δm=5.65, max_depth=5069 ppm, dilution=1.006). Require DIA/ground follow-up to rule out BEB.</td>
+      </tr>
+      
+      <tr>
+        <td><code>difference_image_centroid</code></td>
+        <td><span class="badge badge-WARN">WARN</span></td>
+        <td>0.500</td>
+        <td>
+          
+          <div><code>metrics.difference_image_centroid.centroid_col</code> = <code>4.9289797313570345</code></div>
+          
+          <div><code>metrics.difference_image_centroid.centroid_row</code> = <code>6.537356999363782</code></div>
+          
+          <div><code>metrics.difference_image_centroid.target_col</code> = <code>5.0969864210122955</code></div>
+          
+          <div><code>metrics.difference_image_centroid.target_row</code> = <code>5.269977671574306</code></div>
+          
+          <div><code>metrics.difference_image_centroid.dx_pix</code> = <code>-0.168006689655261</code></div>
+          
+          <div><code>metrics.difference_image_centroid.dy_pix</code> = <code>1.2673793277894756</code></div>
+          
+          <div><code>metrics.difference_image_centroid.centroid_offset_pix</code> = <code>1.278466506513574</code></div>
+          
+          <div><code>metrics.difference_image_centroid.centroid_offset_arcsec</code> = <code>26.847796636785056</code></div>
+          
+          <div><code>metrics.difference_image_centroid.centroid_offset_sigma</code> = <code>0.38428159278884927</code></div>
+          
+          <div><code>metrics.difference_image_centroid.mahalanobis_distance</code> = <code>0.8432981751043866</code></div>
+          
+          <div><code>metrics.difference_image_centroid.centroid_p_value</code> = <code>0.7007697494244804</code></div>
+          
+          <div><code>metrics.difference_image_centroid.diff_image_snr</code> = <code>0.7524145343388275</code></div>
+          
+          <div><code>metrics.difference_image_centroid.chi2_reduced</code> = <code>3.6316012095276897</code></div>
+          
+          <div><code>metrics.difference_image_centroid.prf_model_type</code> = <code>gaussian_fallback</code></div>
+          
+          <div><code>metrics.difference_image_centroid.is_saturated</code> = <code>False</code></div>
+          
+        </td>
+        <td>Low difference-image SNR (0.8 &lt; 3.0); centroid offset 26.8&#34; (0.4 sigma) is unreliable.</td>
+      </tr>
+      
+      <tr>
+        <td><code>transit_fit_morphology</code></td>
+        <td><span class="badge badge-PASS">PASS</span></td>
+        <td>1.000</td>
+        <td>
+          
+          <div><code>metrics.transit_fit_morphology.t0_btjd</code> = <code>1393.2411435100414</code></div>
+          
+          <div><code>metrics.transit_fit_morphology.duration_hours</code> = <code>19.802504326534212</code></div>
+          
+          <div><code>metrics.transit_fit_morphology.depth_ppm</code> = <code>2183.3488133519527</code></div>
+          
+          <div><code>metrics.transit_fit_morphology.k_ratio</code> = <code>0.04383954693174083</code></div>
+          
+          <div><code>metrics.transit_fit_morphology.impact_parameter_b</code> = <code>0.437555934355814</code></div>
+          
+          <div><code>metrics.transit_fit_morphology.rp_rjup</code> = <code>0.27252460516554655</code></div>
+          
+          <div><code>metrics.transit_fit_morphology.rp_err_rjup</code> = <code>0.16748374921761364</code></div>
+          
+          <div><code>metrics.transit_fit_morphology.dilution_factor</code> = <code>1.0060105060436182</code></div>
+          
+          <div><code>metrics.transit_fit_morphology.v_shaped</code> = <code>False</code></div>
+          
+          <div><code>metrics.transit_fit_morphology.asymmetry_sigma</code> = <code>0.4609641575179525</code></div>
+          
+          <div><code>metrics.transit_fit_morphology.chi2_reduced</code> = <code>3.7785148774938033</code></div>
+          
+        </td>
+        <td>Physical transit fit clean: Rp=0.27+/-0.17 R_J (k=0.0438, b=0.44, T14=19.80 h, dilution=1.006).</td>
+      </tr>
+      
+      <tr>
+        <td><code>period_posterior_window</code></td>
+        <td><span class="badge badge-PASS">PASS</span></td>
+        <td>1.000</td>
+        <td>
+          
+          <div><code>metrics.period_posterior_window.period_p16_days</code> = <code>484.04793310206776</code></div>
+          
+          <div><code>metrics.period_posterior_window.period_p50_days</code> = <code>1213.7370684550513</code></div>
+          
+          <div><code>metrics.period_posterior_window.period_p84_days</code> = <code>2230.7926331000376</code></div>
+          
+          <div><code>metrics.period_posterior_window.period_map_days</code> = <code>242.35737508310146</code></div>
+          
+          <div><code>metrics.period_posterior_window.excluded_period_frac</code> = <code>0.0375</code></div>
+          
+        </td>
+        <td>Period posterior P = 1213.7 (+1017.1 / -729.7) d (MAP=242.4 d; 3.8% of log-P grid suppressed by window/archival exclusion).</td>
+      </tr>
+      
+      <tr>
+        <td><code>rho_star_consistency</code></td>
+        <td><span class="badge badge-WARN">WARN</span></td>
+        <td>0.550</td>
+        <td>
+          
+          <div><code>metrics.rho_star_consistency.rho_star_transit_circ_cgs</code> = <code>1.1220395953533684</code></div>
+          
+          <div><code>metrics.rho_star_consistency.rho_star_stellar_cgs</code> = <code>3.345804750563404</code></div>
+          
+          <div><code>metrics.rho_star_consistency.rho_ratio</code> = <code>0.33535716486875894</code></div>
+          
+          <div><code>metrics.rho_star_consistency.rho_zscore</code> = <code>-6.6464283513124105</code></div>
+          
+        </td>
+        <td>Photo-eccentric or host-density tension (rho_circ/rho_star=0.34, z=-6.6): indicates high eccentricity or blended host.</td>
+      </tr>
+      
+      <tr>
+        <td><code>secondary_eclipse</code></td>
+        <td><span class="badge badge-PASS">PASS</span></td>
+        <td>1.000</td>
+        <td>
+          
+          <div><code>metrics.secondary_eclipse.max_secondary_snr</code> = <code>0.0</code></div>
+          
+          <div><code>metrics.secondary_eclipse.best_secondary_depth_ppm</code> = <code>0.0</code></div>
+          
+          <div><code>metrics.secondary_eclipse.best_secondary_btjd</code> = <code>None</code></div>
+          
+          <div><code>metrics.secondary_eclipse.n_posterior_epochs_tested</code> = <code>0</code></div>
+          
+        </td>
+        <td>No significant secondary eclipse across 0 posterior epochs (max SNR=0.00, primary=1488 ppm).</td>
+      </tr>
+      
+      <tr>
+        <td><code>host_classification</code></td>
+        <td><span class="badge badge-PASS">PASS</span></td>
+        <td>1.000</td>
+        <td>
+          
+          <div><code>metrics.host_classification.logg</code> = <code>4.61878</code></div>
+          
+          <div><code>metrics.host_classification.teff_k</code> = <code>3948.0</code></div>
+          
+          <div><code>metrics.host_classification.is_giant_or_clump</code> = <code>False</code></div>
+          
+          <div><code>metrics.host_classification.is_yso_or_dipper</code> = <code>False</code></div>
+          
+        </td>
+        <td>Main-sequence/subgiant host (log g=4.62, Teff=3948 K).</td>
+      </tr>
+      
+      <tr>
+        <td><code>gaia_epoch_rv</code></td>
+        <td><span class="badge badge-FAIL">FAIL</span></td>
+        <td>0.000</td>
+        <td>
+          
+          <div><code>metrics.gaia_epoch_rv.n_rv_epochs</code> = <code>0</code></div>
+          
+          <div><code>metrics.gaia_epoch_rv.rv_scatter_kms</code> = <code>5.824738989439472</code></div>
+          
+          <div><code>metrics.gaia_epoch_rv.max_companion_mass_mjup_p50</code> = <code>308.27831845572643</code></div>
+          
+          <div><code>metrics.gaia_epoch_rv.min_implied_mass_mjup</code> = <code>308.27831845572643</code></div>
+          
+          <div><code>metrics.gaia_epoch_rv.grvs_mag</code> = <code>12.436651</code></div>
+          
+        </td>
+        <td>Gaia DR4 RVS variability (scatter=5.82 km/s) implies companion mass &gt;= 308.3 M_J &gt; 80 M_J: stellar eclipsing binary.</td>
+      </tr>
+      
+      <tr>
+        <td><code>gaia_epoch_astrometry</code></td>
+        <td><span class="badge badge-WARN">WARN</span></td>
+        <td>0.600</td>
+        <td>
+          
+          <div><code>metrics.gaia_epoch_astrometry.n_astro_epochs</code> = <code>0</code></div>
+          
+          <div><code>metrics.gaia_epoch_astrometry.ruwe</code> = <code>None</code></div>
+          
+          <div><code>metrics.gaia_epoch_astrometry.hgca_chi2</code> = <code>None</code></div>
+          
+          <div><code>metrics.gaia_epoch_astrometry.m_max_mjup_p50</code> = <code>6.849484624300141</code></div>
+          
+          <div><code>metrics.gaia_epoch_astrometry.m_max_mjup_p84</code> = <code>11.391626741233686</code></div>
+          
+          <div><code>metrics.gaia_epoch_astrometry.light_cancellation_caveat</code> = <code>True</code></div>
+          
+        </td>
+        <td>light-cancellation ambiguity (Delta_alpha ~ a * [q/(1+q) - beta] with beta = L2/(L1+L2); low RUWE never clears a near-equal-mass luminous binary without RV constraints)</td>
+      </tr>
+      
+      <tr>
+        <td><code>fpp_indicative</code></td>
+        <td><span class="badge badge-WARN">WARN</span></td>
+        <td>0.350</td>
+        <td>
+          
+          <div><code>metrics.fpp_indicative.validation_tier</code> = <code>FPP_INDICATIVE</code></div>
+          
+          <div><code>metrics.fpp_indicative.requires_rv_for_confirmation</code> = <code>True</code></div>
+          
+          <div><code>metrics.fpp_indicative.has_high_res_imaging</code> = <code>False</code></div>
+          
+          <div><code>metrics.fpp_indicative.fpp_p16</code> = <code>0.11451014106125848</code></div>
+          
+          <div><code>metrics.fpp_indicative.fpp_p50</code> = <code>0.11751133068997377</code></div>
+          
+          <div><code>metrics.fpp_indicative.fpp_p84</code> = <code>0.13686615013327907</code></div>
+          
+          <div><code>metrics.fpp_indicative.nfpp_p50</code> = <code>0.00343053485971607</code></div>
+          
+          <div><code>metrics.fpp_indicative.p_tp</code> = <code>0.6528884830789344</code></div>
+          
+          <div><code>metrics.fpp_indicative.p_eb</code> = <code>0.0007906479530085896</code></div>
+          
+          <div><code>metrics.fpp_indicative.p_ptp_stp</code> = <code>0.22389559761482952</code></div>
+          
+          <div><code>metrics.fpp_indicative.p_peb_seb</code> = <code>0.0050878929962132075</code></div>
+          
+          <div><code>metrics.fpp_indicative.p_dtp_btp</code> = <code>0.040569928040641495</code></div>
+          
+          <div><code>metrics.fpp_indicative.p_deb_beb</code> = <code>0.07302587047315467</code></div>
+          
+          <div><code>metrics.fpp_indicative.p_ntp_neb</code> = <code>0.003741579843218073</code></div>
+          
+          <div><code>metrics.fpp_indicative.n_period_draws</code> = <code>25</code></div>
+          
+          <div><code>metrics.fpp_indicative.backend</code> = <code>exomono_triceratops_mc</code></div>
+          
+        </td>
+        <td>Indicative period-marginalized FPP=0.1175 [P16=0.1145, P84=0.1369], NFPP=3.4305e-03 across 25 period draws; unresolved bound ceiling P(PEB+SEB)=0.0051. Caveats: FPP_INDICATIVE (periodic-TOI calibration); no high-res imaging contrast curve.</td>
+      </tr>
+      
+      <tr>
+        <td><code>novelty_crossmatch</code></td>
+        <td><span class="badge badge-WARN">WARN</span></td>
+        <td>0.550</td>
+        <td>
+          
+          <div><code>metrics.novelty_crossmatch.novelty_status</code> = <code>KNOWN_VAR</code></div>
+          
+          <div><code>metrics.novelty_crossmatch.is_novel</code> = <code>False</code></div>
+          
+          <div><code>metrics.novelty_crossmatch.n_confirmed_planets</code> = <code>0</code></div>
+          
+          <div><code>metrics.novelty_crossmatch.n_tois</code> = <code>0</code></div>
+          
+          <div><code>metrics.novelty_crossmatch.n_ctois</code> = <code>0</code></div>
+          
+          <div><code>metrics.novelty_crossmatch.n_known_ebs</code> = <code>0</code></div>
+          
+          <div><code>metrics.novelty_crossmatch.n_pht_matches</code> = <code>0</code></div>
+          
+          <div><code>metrics.novelty_crossmatch.n_hawthorn24_matches</code> = <code>0</code></div>
+          
+          <div><code>metrics.novelty_crossmatch.n_binnenfeld26_matches</code> = <code>0</code></div>
+          
+          <div><code>metrics.novelty_crossmatch.n_bibcodes</code> = <code>0</code></div>
+          
+        </td>
+        <td>Previously cataloged candidate or non-EB variable: Variability(1).</td>
+      </tr>
+      
+    </tbody>
+  </table>
+
+  <h2>Pre-Registered Chromaticity Predictions (Sloan g', r', i', z' vs TESS T)</h2>
+  <table>
+    <thead><tr><th>Band</th><th>lambda_eff (nm)</th><th>Planet Depth (ppm)</th><th>Blended EB Depth (ppm)</th><th>Planet dD/D (%)</th><th>EB dD/D (%)</th><th>Discriminator (dEB - dPl)/DT</th></tr></thead>
+    <tbody>
+      
+      <tr>
+        <td><strong>g&#39;</strong></td>
+        <td>477.0</td>
+        <td>1591.5</td>
+        <td>1190.6</td>
+        <td>+6.97%</td>
+        <td>-19.98%</td>
+        <td>-0.270</td>
+      </tr>
+      
+      <tr>
+        <td><strong>r&#39;</strong></td>
+        <td>623.0</td>
+        <td>1528.9</td>
+        <td>1362.9</td>
+        <td>+2.76%</td>
+        <td>-8.39%</td>
+        <td>-0.112</td>
+      </tr>
+      
+      <tr>
+        <td><strong>i&#39;</strong></td>
+        <td>762.0</td>
+        <td>1492.8</td>
+        <td>1472.2</td>
+        <td>+0.34%</td>
+        <td>-1.05%</td>
+        <td>-0.014</td>
+      </tr>
+      
+      <tr>
+        <td><strong>z&#39;</strong></td>
+        <td>913.0</td>
+        <td>1466.4</td>
+        <td>1555.3</td>
+        <td>-1.44%</td>
+        <td>+4.54%</td>
+        <td>+0.060</td>
+      </tr>
+      
+      <tr>
+        <td><strong>T</strong></td>
+        <td>786.5</td>
+        <td>1487.8</td>
+        <td>1487.8</td>
+        <td>+0.00%</td>
+        <td>+0.00%</td>
+        <td>+0.000</td>
+      </tr>
+      
+    </tbody>
+  </table>
+
+  <div class="caveats">
+    <h3 style="margin-top:0;">Scientific Integrity Caveats</h3>
+    <ul>
+      
+      <li>Validation Tier FPP_INDICATIVE: Statistical FPP alone never establishes planetary confirmation for giant candidates (Rp &gt;= 0.4 R_Jup), because brown dwarfs and late-M dwarfs share the ~1 R_Jup radius plateau; RV mass measurement is required for CONFIRMED status.</li>
+      
+      <li>SB2 Light-Cancellation Caveat: Low Gaia RUWE or small photocentre amplitude Delta_alpha ~ a * (q/(1+q) - beta) with beta = L2/(L1+L2) cannot independently exclude a near-equal-mass luminous spectroscopic binary (SB2) without RVS/RV follow-up.</li>
+      
+    </ul>
+  </div>
+</body>
+</html>

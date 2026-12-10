@@ -51,6 +51,32 @@ class TessDataTest(absltest.TestCase):
         self.assertIn("quality", df.columns)
         self.assertEqual(int(df["quality"].iloc[2]), 32)
 
+    def test_fetch_tpf_path_caches_without_cwd_side_effect(self):
+        from pathlib import Path
+        from unittest import mock
+        from astropy.io import fits
+        from exomono.storage.cache_manager import TieredCacheManager
+        from exomono.storage.db import ExoMonoDB
+
+        tmpdir = Path(self.create_tempdir().full_path)
+        hdu = fits.HDUList([fits.PrimaryHDU()])
+
+        class _FakeTpf:
+            def to_fits(self, output_fn=None, overwrite=False):
+                hdu.writeto(output_fn, overwrite=overwrite)
+
+        with ExoMonoDB(tmpdir / "test.db") as store:
+            cm = TieredCacheManager(tmpdir / "cache", db=store)
+            cli = tess.TessClient(cache=cm)
+            with mock.patch(
+                "lightkurve.search_targetpixelfile",
+                return_value=[mock.Mock(download=mock.Mock(return_value=_FakeTpf()))],
+            ):
+                p = cli.fetch_tpf_path(999999, 1)
+        self.assertIsNotNone(p)
+        self.assertTrue(p.exists())
+        self.assertFalse(Path("999999-targ.fits").exists())
+
 
 if __name__ == "__main__":
     absltest.main()

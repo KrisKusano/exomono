@@ -1,0 +1,279 @@
+{
+  "calibrated_min_snr_blind": 7.688345454255696,
+  "completeness_grid": [
+    {
+      "completeness": 0.0,
+      "depth_ppm": 500.0,
+      "duration_hours": 4.0,
+      "median_snr_red": 7.1441660646592355,
+      "n_recovered": 0,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 1500.0,
+      "duration_hours": 4.0,
+      "median_snr_red": 10.670907095786443,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 4000.0,
+      "duration_hours": 4.0,
+      "median_snr_red": 26.475120136839237,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 10000.0,
+      "duration_hours": 4.0,
+      "median_snr_red": 60.97800976379339,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 15000.0,
+      "duration_hours": 4.0,
+      "median_snr_red": 93.61394345876094,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 0.6,
+      "depth_ppm": 500.0,
+      "duration_hours": 8.0,
+      "median_snr_red": 7.546601538291368,
+      "n_recovered": 3,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 1500.0,
+      "duration_hours": 8.0,
+      "median_snr_red": 13.8182110740039,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 4000.0,
+      "duration_hours": 8.0,
+      "median_snr_red": 31.53751361855256,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 10000.0,
+      "duration_hours": 8.0,
+      "median_snr_red": 76.98306801112768,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 15000.0,
+      "duration_hours": 8.0,
+      "median_snr_red": 122.80084835743142,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 0.2,
+      "depth_ppm": 500.0,
+      "duration_hours": 16.0,
+      "median_snr_red": 0.0,
+      "n_recovered": 1,
+      "n_trials": 5
+    },
+    {
+      "completeness": 0.8,
+      "depth_ppm": 1500.0,
+      "duration_hours": 16.0,
+      "median_snr_red": 12.171634587284483,
+      "n_recovered": 4,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 4000.0,
+      "duration_hours": 16.0,
+      "median_snr_red": 31.821249377175732,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 10000.0,
+      "duration_hours": 16.0,
+      "median_snr_red": 74.00364808282622,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 15000.0,
+      "duration_hours": 16.0,
+      "median_snr_red": 99.36389862472909,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 0.6,
+      "depth_ppm": 500.0,
+      "duration_hours": 24.0,
+      "median_snr_red": 8.067746438496586,
+      "n_recovered": 3,
+      "n_trials": 5
+    },
+    {
+      "completeness": 0.8,
+      "depth_ppm": 1500.0,
+      "duration_hours": 24.0,
+      "median_snr_red": 11.80967533690616,
+      "n_recovered": 4,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 4000.0,
+      "duration_hours": 24.0,
+      "median_snr_red": 22.34911358074383,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 10000.0,
+      "duration_hours": 24.0,
+      "median_snr_red": 58.045545137490066,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 15000.0,
+      "duration_hours": 24.0,
+      "median_snr_red": 99.05315830535962,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 0.4,
+      "depth_ppm": 500.0,
+      "duration_hours": 36.0,
+      "median_snr_red": 7.412189766002867,
+      "n_recovered": 2,
+      "n_trials": 5
+    },
+    {
+      "completeness": 0.8,
+      "depth_ppm": 1500.0,
+      "duration_hours": 36.0,
+      "median_snr_red": 14.234609705070685,
+      "n_recovered": 4,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 4000.0,
+      "duration_hours": 36.0,
+      "median_snr_red": 24.138871901878993,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 10000.0,
+      "duration_hours": 36.0,
+      "median_snr_red": 53.50969738991526,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 15000.0,
+      "duration_hours": 36.0,
+      "median_snr_red": 60.39110722368344,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 0.4,
+      "depth_ppm": 500.0,
+      "duration_hours": 48.0,
+      "median_snr_red": 0.0,
+      "n_recovered": 2,
+      "n_trials": 5
+    },
+    {
+      "completeness": 0.8,
+      "depth_ppm": 1500.0,
+      "duration_hours": 48.0,
+      "median_snr_red": 8.167305065354258,
+      "n_recovered": 4,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 4000.0,
+      "duration_hours": 48.0,
+      "median_snr_red": 23.98417805642969,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 10000.0,
+      "duration_hours": 48.0,
+      "median_snr_red": 22.374960869549195,
+      "n_recovered": 5,
+      "n_trials": 5
+    },
+    {
+      "completeness": 1.0,
+      "depth_ppm": 15000.0,
+      "duration_hours": 48.0,
+      "median_snr_red": 37.77681491802536,
+      "n_recovered": 5,
+      "n_trials": 5
+    }
+  ],
+  "completeness_png_path": "artifacts\\campaigns\\pilot_b\\pilot_b_completeness.png",
+  "created_utc": "2026-12-10T01:32:18.954321+00:00",
+  "detrend_max_duration_hours": 48.0,
+  "detrend_window_days": 6.0,
+  "empirical_far_inverted_at_calibrated": 0.0625,
+  "empirical_far_inverted_per_star": 0.1875,
+  "empirical_far_scrambled_at_calibrated": 0.0,
+  "empirical_far_scrambled_per_star": 0.0,
+  "expected_yield_note": "Calibration pilot expectation at N = 2,000 dwarfs/subgiants: ~0.1 expected real transiting long-period giant planets (P > 50 d; geometric P_tr ~ 0.5-1%, cold-giant occurrence ~1-2%, multi-sector duty-cycle ~50%). This sweep primarily measures completeness across 4-48 h and empirical FAR < 1e-3/star.",
+  "matched_filter_durations_hours": [
+    1.5,
+    1.85,
+    2.3,
+    2.85,
+    3.55,
+    4.4,
+    5.5,
+    6.85,
+    8.5,
+    10.6,
+    13.2,
+    16.5,
+    20.6,
+    25.7,
+    32.0,
+    39.5,
+    48.0
+  ],
+  "max_duration_ratio_r": 1.25,
+  "n_completeness_trials_per_cell": 5,
+  "n_inverted_hits": 3,
+  "n_lightcurves_audited": 16,
+  "n_scrambled_hits": 0,
+  "selection_bias_note": "Mode B target selection enforces logg >= 3.5 (excluding RGB and red-clump giants to suppress granulation/asteroseismic false single events), T <= 11.0 mag (RV follow-up feasibility bias toward bright hosts), n_sectors >= 3 (favoring ecliptic poles / CVZ), and exclusion of previously vetted ExoFOP TOIs/CTOIs."
+}
