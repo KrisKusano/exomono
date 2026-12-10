@@ -19,6 +19,7 @@ def default_vetting_thresholds() -> dict[str, MetricValue]:
         "warn_planet_radius_rjup": 1.5,
         "max_planet_radius_rjup": 2.0,
         "fpp_warn_threshold": 0.015,
+        "fpp_hold_threshold": 0.06,
         "fpp_fail_threshold": 0.50,
         "nfpp_warn_threshold": 0.001,
         "nfpp_fail_threshold": 0.10,
@@ -160,6 +161,18 @@ def resolve_packet_field(packet: SkepticPacket, field_id: str) -> tuple[bool, Me
     return False, None
 
 
+def _coerce_bool(val: MetricValue) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    return None
+
+
 def _values_match(
     a: MetricValue,
     b: MetricValue,
@@ -167,7 +180,9 @@ def _values_match(
     abs_tol: float,
 ) -> bool:
     if isinstance(a, bool) or isinstance(b, bool):
-        return isinstance(a, bool) and isinstance(b, bool) and (a is b)
+        ba = _coerce_bool(a)
+        bb = _coerce_bool(b)
+        return ba is not None and bb is not None and (ba is bb)
     if a is None or b is None:
         return a is None and b is None
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
@@ -192,9 +207,20 @@ _NUM_TOKEN_RE = re.compile(
 )
 
 
-def extract_numeric_tokens(text: str) -> list[float]:
+def extract_numeric_tokens(
+    text: str,
+    extra_ids: Sequence[str] = (),
+) -> list[float]:
     """Extract quantitative numeric tokens from prose, ignoring identifiers, dates & list bullets."""
-    cleaned = _ISO_DATE_RE.sub(" ", text)
+    cleaned = text
+    for raw_id in extra_ids:
+        if raw_id:
+            cleaned = re.sub(
+                r"(?<![A-Za-z0-9_.])" + re.escape(raw_id) + r"(?![A-Za-z0-9_.])",
+                " ",
+                cleaned,
+            )
+    cleaned = _ISO_DATE_RE.sub(" ", cleaned)
     cleaned = _ENUM_PREFIX_RE.sub(" ", cleaned)
     cleaned = _FIELD_PATH_RE.sub(" ", cleaned)
     cleaned = _KNOWN_ID_RE.sub(" ", cleaned)
@@ -268,9 +294,12 @@ def validate_and_gate_verdict(
 
     # 3. Ungrounded number scanner over summary + key_risks
     prose_segments = [verdict.summary, *verdict.key_risks]
+    packet_ids = tuple(
+        s for s in (packet.candidate_id, packet.blinded_host_id) if s
+    )
     ungrounded: list[float] = []
     for seg in prose_segments:
-        for num in extract_numeric_tokens(seg):
+        for num in extract_numeric_tokens(seg, extra_ids=packet_ids):
             if not any(
                 math.isclose(num, v, rel_tol=rel_tol, abs_tol=abs_tol)
                 for v in verified_numeric_values
