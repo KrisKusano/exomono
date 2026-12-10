@@ -281,15 +281,17 @@ def fit_transit_morphology(
     # Grazing V-shape test: b > 1 - k.
     v_shaped = bool(b_hat > max(0.0, 1.0 - k_hat))
 
-    # Split-half ingress vs egress symmetry check.
-    in_left = (t_w >= t0_hat - 0.5 * d_hat) & (t_w <= t0_hat)
+    # Split-half ingress vs egress symmetry check on residuals from the symmetric template.
+    in_left = (t_w >= t0_hat - 0.5 * d_hat) & (t_w < t0_hat)
     in_right = (t_w > t0_hat) & (t_w <= t0_hat + 0.5 * d_hat)
     asym_sigma = 0.0
     if int(np.sum(in_left)) >= 2 and int(np.sum(in_right)) >= 2:
-        cont = base_hat + slope_hat * (t_w - t0_hat)
-        dip_series = 1.0 - f_w / np.maximum(cont, 1e-6)
-        mean_l = float(np.mean(dip_series[in_left]))
-        mean_r = float(np.mean(dip_series[in_right]))
+        best_model = _diluted_transit_flux(
+            t_w, t0_hat, k_hat, b_hat, d_hat, base_hat, slope_hat, dil, u1, u2
+        )
+        resid = f_w - best_model
+        mean_l = float(np.mean(resid[in_left]))
+        mean_r = float(np.mean(resid[in_right]))
         err_l = float(np.sqrt(np.sum(e_w[in_left] ** 2)) / np.sum(in_left))
         err_r = float(np.sqrt(np.sum(e_w[in_right] ** 2)) / np.sum(in_right))
         asym_sigma = float(abs(mean_l - mean_r) / max(math.hypot(err_l, err_r), 1e-9))
