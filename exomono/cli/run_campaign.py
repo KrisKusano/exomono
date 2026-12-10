@@ -29,13 +29,18 @@ _OUTPUT_DIR = flags.DEFINE_string(
 )
 _MAX_TARGETS = flags.DEFINE_integer(
     "max_targets",
-    10,
+    15,
     "Maximum number of targets/orbits per campaign sweep.",
 )
 _MC_SAMPLES = flags.DEFINE_integer(
     "mc_samples",
     100_000,
     "Number of Monte Carlo draws per Gaia DR4 orbit in Pilot A.",
+)
+_ENG_TRIALS = flags.DEFINE_integer(
+    "eng_trials_per_cell",
+    5,
+    "Number of injection-recovery trials per duration x depth cell in Pilot B engineering.",
 )
 _OFFLINE = flags.DEFINE_boolean(
     "offline",
@@ -48,9 +53,9 @@ def execute_campaigns(
     campaign: str,
     output_dir: str | Path,
     cfg: config.PipelineConfig,
-    max_targets: int = 10,
+    max_targets: int = 15,
     mc_samples: int = 100_000,
-    eng_trials_per_cell: int = 2,
+    eng_trials_per_cell: int = 5,
     eng_durations_hours: tuple[float, ...] = (4.0, 8.0, 16.0, 24.0, 36.0, 48.0),
     eng_depths_ppm: tuple[float, ...] = (500.0, 1500.0, 4000.0, 10000.0, 15000.0),
     offline: bool = False,
@@ -107,7 +112,7 @@ def execute_campaigns(
                     max_bytes=int(cfg.cache_max_gb * 1024**3),
                 )
                 t_cli = tess.TessClient(cache=cache)
-                for tgt in targets_b[: min(6, len(targets_b))]:
+                for tgt in targets_b[:max_targets]:
                     try:
                         lcs = t_cli.fetch_lightcurves(
                             tic_id=tgt.tic_id,
@@ -116,10 +121,14 @@ def execute_campaigns(
                         )
                         if lcs:
                             cached_lcs_by_tic[tgt.tic_id] = lcs
-                            for lc in lcs[:1]:
+                            for lc in lcs[:2]:
                                 arr_t = np.asarray(lc.time_btjd, dtype=float)
                                 arr_f = np.asarray(lc.flux, dtype=float)
-                                arr_q = np.asarray(lc.quality, dtype=np.int64) if len(lc.quality) == len(arr_t) else np.zeros_like(arr_t, dtype=np.int64)
+                                arr_q = (
+                                    np.asarray(lc.quality, dtype=np.int64)
+                                    if len(lc.quality) == len(arr_t)
+                                    else np.zeros_like(arr_t, dtype=np.int64)
+                                )
                                 good = tess.quality_good_mask(arr_q) & np.isfinite(arr_t) & np.isfinite(arr_f)
                                 if int(np.sum(good)) >= 100:
                                     eng_lcs.append((arr_t[good], arr_f[good]))
@@ -131,7 +140,7 @@ def execute_campaigns(
             if lk_root.exists():
                 import lightkurve as lk
 
-                for fits_p in sorted(lk_root.glob("*/*lc.fits"))[:3]:
+                for fits_p in sorted(lk_root.glob("*/*lc.fits"))[:6]:
                     try:
                         lk_lc = lk.read(str(fits_p))
                         arr_t = np.asarray(lk_lc.time.value, dtype=float)
@@ -163,9 +172,10 @@ def execute_campaigns(
             n_trials_per_cell=eng_trials_per_cell,
         )
         sweep_rep = pilot_b.run_scaled_ffi_sweep(
-            targets=targets_b[: min(6, len(targets_b))],
+            targets=targets_b[:max_targets],
             output_dir=out_dir / "pilot_b",
             cfg=cfg,
+            min_snr_blind=eng_rep.calibrated_min_snr_blind,
             lc_fetcher=(lambda t: cached_lcs_by_tic.get(t.tic_id, [])) if not offline else None,
             offline=offline,
         )
@@ -175,7 +185,10 @@ def execute_campaigns(
             "n_lightcurves_audited_engineering": eng_rep.n_lightcurves_audited,
             "empirical_far_inverted_per_star": eng_rep.empirical_far_inverted_per_star,
             "empirical_far_scrambled_per_star": eng_rep.empirical_far_scrambled_per_star,
+            "empirical_far_inverted_at_calibrated": eng_rep.empirical_far_inverted_at_calibrated,
+            "empirical_far_scrambled_at_calibrated": eng_rep.empirical_far_scrambled_at_calibrated,
             "calibrated_min_snr_blind": eng_rep.calibrated_min_snr_blind,
+            "min_snr_used_in_sweep": sweep_rep.min_snr_used,
             "completeness_png": eng_rep.completeness_png_path,
             "n_ffi_lightcurves_scanned": sweep_rep.n_lightcurves_scanned,
             "n_raw_dip_events": sweep_rep.n_raw_dip_events,
@@ -216,6 +229,7 @@ def main(argv: list[str]) -> None:
         cfg=cfg,
         max_targets=int(_MAX_TARGETS.value),
         mc_samples=int(_MC_SAMPLES.value),
+        eng_trials_per_cell=int(_ENG_TRIALS.value),
         offline=bool(_OFFLINE.value),
     )
     if cfg.output_format == "json":

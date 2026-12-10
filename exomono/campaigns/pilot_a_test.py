@@ -13,12 +13,16 @@ from exomono import config
 from exomono.campaigns.pilot_a import (
     compute_mode_a_look_elsewhere,
     fetch_mode_a_orbits,
+    match_sectors_to_windows,
     run_pilot_a_sweep,
 )
-from exomono.data.gaia_dr4 import GaiaDR4Client
+from exomono.campaigns.pipeline_steps import compute_tpf_diff_image, render_candidate_dossier_bundle
+from exomono.data.gaia_dr4 import GaiaDR4Client, GaiaNeighbor
 from exomono.data.tess import TessLightCurveData, TessSectorVisibility
 from exomono.detect import astrometry_predict as ap
 from exomono.detect.matched_filter import inject_trapezoid_transit
+from exomono.report.dossier import DossierData
+from exomono.vet.physics import PeriodPosteriorResult
 
 
 class PilotATest(absltest.TestCase):
@@ -28,7 +32,6 @@ class PilotATest(absltest.TestCase):
         self.assertGreater(p_corr, p_raw)
         self.assertLess(p_corr, 1e-4)
 
-        # Mock Gaia TAP schema introspection + candidate/orbit JOIN query
         def handler(request: httpx.Request) -> httpx.Response:
             q = request.url.params.get("QUERY", "") or (request.content.decode("utf-8"))
             if "tap_schema.tables" in q:
@@ -86,11 +89,31 @@ class PilotATest(absltest.TestCase):
         self.assertEqual(warns, [])
         self.assertEqual(orbits[0].source_id, 12345678901234)
 
-    def test_pilot_a_end_to_end_targeted_dip_recovery_vetting_and_skeptic(self):
+    def test_match_sectors_to_windows_does_not_drop_later_overlapping_sector(self):
+        vis = [
+            TessSectorVisibility(sector=3, camera=1, ccd=1, col_pix=10.0, row_pix=10.0),
+            TessSectorVisibility(sector=30, camera=1, ccd=2, col_pix=10.0, row_pix=10.0),
+            TessSectorVisibility(sector=57, camera=2, ccd=1, col_pix=10.0, row_pix=10.0),
+        ]
+        # Sector 57 ~ 1325.3 + 56 * 27.4 = 2859.7 BTJD
+        win = ap.ConjunctionWindow(
+            label="CONJ_A",
+            conjunction_ambiguous=True,
+            branch_transit_prob=0.5,
+            t_conj_btjd=2870.0,
+            t_conj_err_days=2.0,
+            expected_duration_hours=12.0,
+            expected_duration_err_hours=1.0,
+            inside_gaia_baseline=False,
+            in_tess_years12=False,
+        )
+        matched = match_sectors_to_windows(vis, [win], max_sectors=2)
+        self.assertIn(57, matched)
+
+    def test_pilot_a_end_to_end_targeted_dip_recovery_vetting_and_populated_bundle(self):
         tmpdir = Path(self.create_tempdir().full_path)
         cfg = config.PipelineConfig(cache_dir=tmpdir / "cache")
 
-        # Edge-on circular orbit producing transiting window inside TESS Sector 14
         A, B, F, G, C, H = ap.campbell_to_thiele_innes(1.0, np.radians(89.9), 0.0, np.radians(90.0))
         orbit = ap.GaiaAstrometricOrbit(
             source_id=987654321,
@@ -148,6 +171,58 @@ class PilotATest(absltest.TestCase):
         self.assertTrue((tmpdir / "out" / "pilot_a_summary.md").exists())
         parsed = json.loads((tmpdir / "out" / "pilot_a_summary.json").read_text(encoding="utf-8"))
         self.assertEqual(parsed["n_dip_hits"], report.n_dip_hits)
+
+        # Verify render_candidate_dossier_bundle accepts real TPF diff_image, neighbors, & period_posterior
+        yy, xx = np.mgrid[0:11, 0:11]
+        psf = np.exp(-0.5 * (((xx - 5.0) ** 2 + (yy - 5.0) ** 2) / 0.8**2))
+        cube = np.ones((len(t), 11, 11)) + psf[None, :, :] * (f[:, None, None] * 1000.0)
+        diff_img = compute_tpf_diff_image(cube, t, win.t_conj_btjd, 14.0)
+        self.assertIsNotNone(diff_img)
+        p_grid = np.geomspace(50.0, 500.0, 40)
+        pdf = np.exp(-0.5 * ((np.log(p_grid) - np.log(200.0)) / 0.3) ** 2)
+        pdf /= np.trapezoid(pdf, p_grid)
+        cdf = np.cumsum(pdf)
+        cdf /= cdf[-1]
+        post = PeriodPosteriorResult(
+            period_grid_days=p_grid.tolist(),
+            posterior_pdf=pdf.tolist(),
+            posterior_cdf=cdf.tolist(),
+            p16_days=145.0,
+            p50_days=200.0,
+            p84_days=270.0,
+            map_period_days=200.0,
+        )
+        d_obj = DossierData(
+            candidate_id="test_full_bundle",
+            tic_id=11223344,
+            sector=14,
+            t0_btjd=win.t_conj_btjd,
+            duration_hours=14.0,
+            depth_ppm=4500.0,
+        )
+        bun = render_candidate_dossier_bundle(
+            d_obj,
+            tmpdir / "bundle",
+            time_btjd=t,
+            raw_flux=f,
+            detrended_flux=f,
+            flux_err=np.full_like(t, 2e-4),
+            diff_image=diff_img,
+            centroid_col=5.01,
+            centroid_row=4.99,
+            gaia_neighbors=[
+                GaiaNeighbor(
+                    source_id=123,
+                    ra_deg_at_epoch=292.171,
+                    dec_deg_at_epoch=53.491,
+                    separation_arcsec=12.0,
+                    delta_g_mag=3.2,
+                )
+            ],
+            period_posterior=post,
+        )
+        self.assertTrue(Path(bun["png_path"]).exists())
+        self.assertGreater(Path(bun["png_path"]).stat().st_size, 30_000)
 
 
 if __name__ == "__main__":

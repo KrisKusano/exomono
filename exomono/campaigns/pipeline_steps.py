@@ -2,26 +2,68 @@
 
 from __future__ import annotations
 
+import datetime
+import json
 import math
 from pathlib import Path
 from typing import Any, Sequence
 
+from absl import logging
+import httpx
 import numpy as np
+from pydantic import BaseModel, Field
 
 from exomono import config
-from exomono.constants import R_JUP_M, R_SUN_M, RHO_SUN_CGS
-from exomono.data.archives import ArchiveClient
+from exomono.constants import R_JUP_M, R_SUN_M, RHO_SUN_CGS, TESS_PIXEL_SCALE_ARCSEC
+from exomono.data.archives import ArchiveClient, recommended_archives_for_target
 from exomono.data.gaia_dr4 import (
+    MAST_INVOKE_URL,
+    GaiaDR4Client,
     GaiaEpochAstrometry,
     GaiaEpochPhotometry,
     GaiaEpochRV,
     GaiaNeighbor,
+    adaptive_blend_delta_mag,
 )
+from exomono.data.tess import TessClient
 from exomono.report import dossier as dossier_mod
 from exomono.report import templates
 from exomono.storage import db
 from exomono.vet import fpp, gaia_vet, instrumental, novelty, physics, pixel_vet
-from exomono.vet.schema import CheckResult, CheckStatus, aggregate_status
+from exomono.vet.schema import CheckResult, CheckStatus, MetricValue, aggregate_status
+
+
+class CandidateTelemetry(BaseModel):
+    """Multi-modal host, Gaia DR4, neighbor, and TPF telemetry for one candidate."""
+
+    tic_id: int
+    gaia_source_id: int | None = None
+    tmag: float = 10.0
+    host_radius_rsun: float = 1.0
+    host_radius_err_rsun: float = 0.05
+    host_mass_msun: float = 1.0
+    host_logg: float = 4.4
+    host_teff_k: float = 5770.0
+    rho_star_cgs: float = RHO_SUN_CGS
+    parallax_mas: float = 10.0
+    ruwe: float | None = None
+    grvs_mag: float | None = None
+    rv_scatter_kms: float | None = None
+    gaia_neighbors: list[GaiaNeighbor] = Field(default_factory=list)
+    queried_cone_arcsec: float | None = None
+    epoch_rv: GaiaEpochRV | None = None
+    epoch_astro: GaiaEpochAstrometry | None = None
+    epoch_phot: GaiaEpochPhotometry | None = None
+    has_high_res_imaging: bool = False
+    target_col: float = 5.0
+    target_row: float = 5.0
+    tpf_cube: Any = None
+    tpf_time_btjd: Any = None
+    tpf_quality: Any = None
+    diff_image: Any = None
+    neighbor_pixel_offsets: list[tuple[float, float]] | None = None
+    host_summary: dict[str, MetricValue] = Field(default_factory=dict)
+    warnings: list[str] = Field(default_factory=list)
 
 
 def ensure_candidate_parent_rows(
@@ -73,7 +115,7 @@ def ensure_candidate_parent_rows(
                 t0_btjd=t0_btjd,
                 duration_hours=duration_hours,
                 depth_ppm=depth_ppm,
-                snr=snr,
+                snr=float(snr),
                 sector=sector,
                 status="NEW",
             )
@@ -99,6 +141,7 @@ def persist_vetting_results_for_candidate(
     run_id: str = "campaign",
     discovery_mode: str = "mode_b_blind",
     config_hash: str = "campaign",
+    snr: float = 10.0,
 ) -> CheckStatus:
     """Persist all `CheckResult` rows to `ExoMonoDB` with full FK parent safety."""
     ensure_candidate_parent_rows(
@@ -119,6 +162,7 @@ def persist_vetting_results_for_candidate(
         run_id=run_id,
         discovery_mode=discovery_mode,
         config_hash=config_hash,
+        snr=snr,
     )
     for res in results:
         store.record_vetting_result(
@@ -141,6 +185,403 @@ def persist_vetting_results_for_candidate(
     return agg
 
 
+def _opt_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        fv = float(val)
+        return fv if math.isfinite(fv) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_host_stellar_params(
+    tic_id: int,
+    ra_deg: float,
+    dec_deg: float,
+    gaia_source_id: int | None = None,
+    default_tmag: float = 10.0,
+    default_radius_rsun: float = 1.0,
+    default_radius_err_rsun: float = 0.05,
+    default_mass_msun: float = 1.0,
+    default_logg: float = 4.4,
+    default_teff_k: float = 5770.0,
+    default_rho_star_cgs: float | None = None,
+    default_parallax_mas: float = 10.0,
+    gaia_client: GaiaDR4Client | None = None,
+    http_client: httpx.Client | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Query MAST TIC (`Mast.Catalogs.Tic.Cone`) + `gaiadr4.gaia_source` for host stellar parameters."""
+    warnings: list[str] = []
+    out: dict[str, Any] = {
+        "tic_id": int(tic_id),
+        "gaia_source_id": gaia_source_id,
+        "tmag": float(default_tmag),
+        "host_radius_rsun": float(default_radius_rsun),
+        "host_radius_err_rsun": float(default_radius_err_rsun),
+        "host_mass_msun": float(default_mass_msun),
+        "host_logg": float(default_logg),
+        "host_teff_k": float(default_teff_k),
+        "rho_star_cgs": float(default_rho_star_cgs) if default_rho_star_cgs is not None else float(RHO_SUN_CGS),
+        "parallax_mas": float(default_parallax_mas),
+        "ruwe": None,
+        "grvs_mag": None,
+        "rv_scatter_kms": None,
+    }
+
+    owns_http = http_client is None
+    h_cli = http_client or httpx.Client(timeout=12.0)
+    try:
+        req = {
+            "service": "Mast.Catalogs.Tic.Cone",
+            "params": {"ra": float(ra_deg), "dec": float(dec_deg), "radius": 10.0 / 3600.0},
+            "format": "json",
+            "pagesize": 15,
+            "page": 1,
+        }
+        resp = h_cli.post(MAST_INVOKE_URL, data={"request": json.dumps(req)})
+        resp.raise_for_status()
+        rows = resp.json().get("data", [])
+        match = next((r for r in rows if str(r.get("ID")) == str(tic_id)), rows[0] if rows else None)
+        if match is not None:
+            if (v := _opt_float(match.get("Tmag"))) is not None:
+                out["tmag"] = v
+            if (v := _opt_float(match.get("rad"))) is not None and v > 0.0:
+                out["host_radius_rsun"] = v
+            if (v := _opt_float(match.get("e_rad"))) is not None and v > 0.0:
+                out["host_radius_err_rsun"] = v
+            if (v := _opt_float(match.get("mass"))) is not None and v > 0.0:
+                out["host_mass_msun"] = v
+            if (v := _opt_float(match.get("logg"))) is not None:
+                out["host_logg"] = v
+            if (v := _opt_float(match.get("Teff"))) is not None and v > 500.0:
+                out["host_teff_k"] = v
+            if (v := _opt_float(match.get("plx"))) is not None and v > 0.0:
+                out["parallax_mas"] = v
+            if (v := _opt_float(match.get("rho"))) is not None and v > 0.0:
+                out["rho_star_cgs"] = v * RHO_SUN_CGS
+            elif out["host_radius_rsun"] > 0.0 and out["host_mass_msun"] > 0.0:
+                out["rho_star_cgs"] = (
+                    out["host_mass_msun"] / (out["host_radius_rsun"] ** 3)
+                ) * RHO_SUN_CGS
+            if out["gaia_source_id"] is None and match.get("GAIA"):
+                try:
+                    out["gaia_source_id"] = int(str(match["GAIA"]).strip())
+                except (TypeError, ValueError):
+                    pass
+    except Exception as exc:  # pylint: disable=broad-except
+        warnings.append(f"MAST TIC host query failed for TIC {tic_id}: {exc}")
+    finally:
+        if owns_http:
+            h_cli.close()
+
+    if gaia_client is not None:
+        try:
+            g_cols = (
+                "source_id, parallax, ruwe, grvs_mag, teff, logg, "
+                "radial_velocity_error, rv_nb_transits"
+            )
+            if out["gaia_source_id"] is not None:
+                adql = (
+                    f"SELECT TOP 1 {g_cols} FROM gaiadr4.gaia_source "
+                    f"WHERE source_id = {int(out['gaia_source_id'])}"
+                )
+            else:
+                rad_deg = 4.0 / 3600.0
+                adql = (
+                    f"SELECT TOP 1 {g_cols} FROM gaiadr4.gaia_source "
+                    f"WHERE 1=CONTAINS(POINT('ICRS', ra, dec), "
+                    f"CIRCLE('ICRS', {ra_deg:.7f}, {dec_deg:.7f}, {rad_deg:.6f}))"
+                )
+            g_rows = gaia_client.query_adql(adql)
+            if g_rows:
+                gr = g_rows[0]
+                if out["gaia_source_id"] is None and gr.get("source_id") is not None:
+                    out["gaia_source_id"] = int(gr["source_id"])
+                if (v := _opt_float(gr.get("parallax"))) is not None and v > 0.0:
+                    out["parallax_mas"] = v
+                if (v := _opt_float(gr.get("ruwe"))) is not None and v > 0.0:
+                    out["ruwe"] = v
+                if (v := _opt_float(gr.get("grvs_mag"))) is not None:
+                    out["grvs_mag"] = v
+                if (v := _opt_float(gr.get("teff"))) is not None and v > 500.0 and default_teff_k == out["host_teff_k"]:
+                    out["host_teff_k"] = v
+                if (v := _opt_float(gr.get("logg"))) is not None and default_logg == out["host_logg"]:
+                    out["host_logg"] = v
+                # Approximate RVS scatter if DR4 scalar RV uncertainty & transit count exist
+                rv_err = _opt_float(gr.get("radial_velocity_error"))
+                rv_n = _opt_float(gr.get("rv_nb_transits"))
+                if rv_err is not None and rv_err > 0.0 and rv_n is not None and rv_n >= 4:
+                    out["rv_scatter_kms"] = rv_err * math.sqrt(rv_n)
+        except Exception as exc:  # pylint: disable=broad-except
+            warnings.append(f"Gaia DR4 host telemetry query failed for TIC {tic_id}: {exc}")
+
+    return out, warnings
+
+
+def compute_tpf_diff_image(
+    flux_cube: np.ndarray,
+    time_btjd: Sequence[float] | np.ndarray,
+    t0_btjd: float,
+    duration_hours: float,
+    quality: Sequence[int] | np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Compute the 2D out-of-transit minus in-transit difference image matching DIA cadences."""
+    cube = np.asarray(flux_cube, dtype=float)
+    t = np.asarray(time_btjd, dtype=float)
+    if cube.ndim != 3 or cube.shape[0] != t.size:
+        return None
+    good_t = np.isfinite(t)
+    if quality is not None and len(quality) == t.size:
+        q = np.asarray(quality, dtype=np.int64)
+        good_t &= q == 0
+    dur_days = max(float(duration_hours) / 24.0, 0.5 / 24.0)
+    in_mask = good_t & (np.abs(t - t0_btjd) <= 0.45 * dur_days)
+    if int(np.sum(in_mask)) < 3:
+        in_mask = good_t & (np.abs(t - t0_btjd) <= 0.50 * dur_days)
+    oot_mask = (
+        good_t
+        & (np.abs(t - t0_btjd) >= 0.65 * dur_days)
+        & (np.abs(t - t0_btjd) <= max(2.5 * dur_days, 1.5))
+    )
+    if int(np.sum(oot_mask)) < 10:
+        oot_mask = good_t & (np.abs(t - t0_btjd) >= 0.65 * dur_days)
+    if int(np.sum(in_mask)) < 2 or int(np.sum(oot_mask)) < 5:
+        return None
+    return np.nanmean(cube[oot_mask], axis=0) - np.nanmean(cube[in_mask], axis=0)
+
+
+def read_tpf_cube_and_wcs(
+    tpf_path: Path,
+    ra_deg: float,
+    dec_deg: float,
+    neighbors: Sequence[GaiaNeighbor] = (),
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, list[tuple[float, float]] | None]:
+    """Read a cached TPF FITS cutout into 3D flux cube, timestamps, quality, WCS target & offsets."""
+    import lightkurve as lk
+
+    tpf = lk.read(str(tpf_path))
+    cube = np.asarray(tpf.flux.value, dtype=float)
+    time_arr = np.asarray(tpf.time.value, dtype=float)
+    qual_arr = (
+        np.asarray(tpf.quality, dtype=np.int64)
+        if hasattr(tpf, "quality") and tpf.quality is not None
+        else np.zeros(time_arr.size, dtype=np.int64)
+    )
+    n_rows, n_cols = cube.shape[1], cube.shape[2]
+    t_col = 0.5 * (n_cols - 1)
+    t_row = 0.5 * (n_rows - 1)
+    nb_offsets: list[tuple[float, float]] | None = None
+
+    wcs_obj = getattr(tpf, "wcs", None)
+    if wcs_obj is not None:
+        try:
+            c_pix, r_pix = wcs_obj.world_to_pixel_values(float(ra_deg), float(dec_deg))
+            if math.isfinite(float(c_pix)) and math.isfinite(float(r_pix)):
+                t_col = float(c_pix)
+                t_row = float(r_pix)
+            offs: list[tuple[float, float]] = []
+            for nb in neighbors[:10]:
+                nc, nr = wcs_obj.world_to_pixel_values(
+                    float(nb.ra_deg_at_epoch), float(nb.dec_deg_at_epoch)
+                )
+                offs.append((float(nc) - t_col, float(nr) - t_row))
+            nb_offsets = offs
+        except Exception:  # pylint: disable=broad-except
+            nb_offsets = None
+    return cube, time_arr, qual_arr, t_col, t_row, nb_offsets
+
+
+def _tangent_neighbor_offsets(
+    ra_deg: float,
+    dec_deg: float,
+    neighbors: Sequence[GaiaNeighbor],
+) -> list[tuple[float, float]]:
+    cos_dec = max(math.cos(math.radians(dec_deg)), 1e-4)
+    out: list[tuple[float, float]] = []
+    for nb in neighbors[:10]:
+        dra_arcsec = (nb.ra_deg_at_epoch - ra_deg) * cos_dec * 3600.0
+        ddec_arcsec = (nb.dec_deg_at_epoch - dec_deg) * 3600.0
+        out.append((-dra_arcsec / TESS_PIXEL_SCALE_ARCSEC, ddec_arcsec / TESS_PIXEL_SCALE_ARCSEC))
+    return out
+
+
+def gather_candidate_telemetry(
+    tic_id: int,
+    ra_deg: float,
+    dec_deg: float,
+    t0_btjd: float,
+    duration_hours: float,
+    depth_ppm: float,
+    sector: int,
+    gaia_source_id: int | None = None,
+    tmag: float = 10.0,
+    host_radius_rsun: float = 1.0,
+    host_radius_err_rsun: float = 0.05,
+    host_mass_msun: float = 1.0,
+    host_logg: float = 4.4,
+    host_teff_k: float = 5770.0,
+    rho_star_cgs: float | None = None,
+    parallax_mas: float = 10.0,
+    gaia_client: GaiaDR4Client | None = None,
+    tess_client: TessClient | None = None,
+    http_client: httpx.Client | None = None,
+    cfg: config.PipelineConfig | None = None,
+    offline: bool = False,
+    fetch_tpf: bool = True,
+) -> CandidateTelemetry:
+    """Collect host stellar parameters, Gaia DR4 neighbors/DataLink epochs, and TPF cutout."""
+    cfg = cfg or config.PipelineConfig()
+    warnings: list[str] = []
+
+    if not offline:
+        host_params, h_warns = fetch_host_stellar_params(
+            tic_id=tic_id,
+            ra_deg=ra_deg,
+            dec_deg=dec_deg,
+            gaia_source_id=gaia_source_id,
+            default_tmag=tmag,
+            default_radius_rsun=host_radius_rsun,
+            default_radius_err_rsun=host_radius_err_rsun,
+            default_mass_msun=host_mass_msun,
+            default_logg=host_logg,
+            default_teff_k=host_teff_k,
+            default_rho_star_cgs=rho_star_cgs,
+            default_parallax_mas=parallax_mas,
+            gaia_client=gaia_client,
+            http_client=http_client,
+        )
+        warnings.extend(h_warns)
+    else:
+        eff_rho = (
+            float(rho_star_cgs)
+            if rho_star_cgs is not None and rho_star_cgs > 0.0
+            else (host_mass_msun / max(host_radius_rsun, 0.1) ** 3) * RHO_SUN_CGS
+        )
+        host_params = {
+            "gaia_source_id": gaia_source_id,
+            "tmag": float(tmag),
+            "host_radius_rsun": float(host_radius_rsun),
+            "host_radius_err_rsun": float(host_radius_err_rsun),
+            "host_mass_msun": float(host_mass_msun),
+            "host_logg": float(host_logg),
+            "host_teff_k": float(host_teff_k),
+            "rho_star_cgs": eff_rho,
+            "parallax_mas": float(parallax_mas),
+            "ruwe": None,
+            "grvs_mag": None,
+            "rv_scatter_kms": None,
+        }
+
+    eff_tmag = float(host_params["tmag"])
+    eff_gid = host_params["gaia_source_id"]
+    cone = (
+        cfg.vetting.gaia_neighbor_search_bright_arcsec
+        if eff_tmag < 8.0
+        else cfg.vetting.gaia_neighbor_search_arcsec
+    )
+    neighbors: list[GaiaNeighbor] = []
+    queried_cone: float | None = None
+    epoch_rv: GaiaEpochRV | None = None
+    epoch_astro: GaiaEpochAstrometry | None = None
+    epoch_phot: GaiaEpochPhotometry | None = None
+
+    if not offline and gaia_client is not None:
+        try:
+            obs_epoch_jy = 2018.5 + max(float(t0_btjd) - 1325.0, 0.0) / 365.25
+            neighbors = gaia_client.query_neighbors(
+                ra_deg=ra_deg,
+                dec_deg=dec_deg,
+                radius_arcsec=cone,
+                target_gmag=eff_tmag,
+                max_delta_mag=adaptive_blend_delta_mag(max(depth_ppm, 50.0)),
+                obs_epoch_jyear=obs_epoch_jy,
+            )
+            queried_cone = float(cone)
+        except Exception as exc:  # pylint: disable=broad-except
+            warnings.append(f"Gaia neighbor cone query failed for TIC {tic_id}: {exc}")
+
+        if eff_gid is not None:
+            for ptype, attr in (
+                ("epoch_rv", "rv"),
+                ("epoch_astrometry", "astro"),
+                ("epoch_photometry", "phot"),
+            ):
+                try:
+                    prod = gaia_client.fetch_epoch_product(eff_gid, ptype)  # type: ignore[arg-type]
+                    if attr == "rv" and isinstance(prod, GaiaEpochRV):
+                        epoch_rv = prod
+                    elif attr == "astro" and isinstance(prod, GaiaEpochAstrometry):
+                        epoch_astro = prod
+                    elif attr == "phot" and isinstance(prod, GaiaEpochPhotometry):
+                        epoch_phot = prod
+                except Exception as exc:  # pylint: disable=broad-except
+                    logging.debug("Gaia DataLink %s unavailable for %s: %s", ptype, eff_gid, exc)
+
+    tpf_cube = tpf_time = tpf_qual = diff_img = None
+    target_col = 5.0
+    target_row = 5.0
+    nb_offsets: list[tuple[float, float]] | None = None
+
+    if not offline and fetch_tpf and tess_client is not None and sector > 0:
+        try:
+            tpf_path = tess_client.fetch_tpf_path(tic_id=tic_id, sector=sector)
+            if tpf_path is not None:
+                tpf_cube, tpf_time, tpf_qual, target_col, target_row, nb_offsets = read_tpf_cube_and_wcs(
+                    tpf_path, ra_deg=ra_deg, dec_deg=dec_deg, neighbors=neighbors
+                )
+                diff_img = compute_tpf_diff_image(
+                    tpf_cube, tpf_time, t0_btjd=t0_btjd, duration_hours=duration_hours, quality=tpf_qual
+                )
+        except Exception as exc:  # pylint: disable=broad-except
+            warnings.append(f"TPF DIA fetch/parse failed for TIC {tic_id} S{sector}: {exc}")
+
+    if nb_offsets is None and neighbors:
+        nb_offsets = _tangent_neighbor_offsets(ra_deg, dec_deg, neighbors)
+
+    host_summary: dict[str, MetricValue] = {
+        "tmag": float(host_params["tmag"]),
+        "host_radius_rsun": float(host_params["host_radius_rsun"]),
+        "host_mass_msun": float(host_params["host_mass_msun"]),
+        "host_logg": float(host_params["host_logg"]),
+        "host_teff_k": float(host_params["host_teff_k"]),
+        "rho_star_cgs": float(host_params["rho_star_cgs"]),
+        "parallax_mas": float(host_params["parallax_mas"]),
+        "ruwe": host_params["ruwe"],
+        "grvs_mag": host_params["grvs_mag"],
+    }
+
+    return CandidateTelemetry(
+        tic_id=tic_id,
+        gaia_source_id=eff_gid,
+        tmag=float(host_params["tmag"]),
+        host_radius_rsun=float(host_params["host_radius_rsun"]),
+        host_radius_err_rsun=float(host_params["host_radius_err_rsun"]),
+        host_mass_msun=float(host_params["host_mass_msun"]),
+        host_logg=float(host_params["host_logg"]),
+        host_teff_k=float(host_params["host_teff_k"]),
+        rho_star_cgs=float(host_params["rho_star_cgs"]),
+        parallax_mas=float(host_params["parallax_mas"]),
+        ruwe=host_params["ruwe"],
+        grvs_mag=host_params["grvs_mag"],
+        rv_scatter_kms=host_params["rv_scatter_kms"],
+        gaia_neighbors=neighbors,
+        queried_cone_arcsec=queried_cone,
+        epoch_rv=epoch_rv,
+        epoch_astro=epoch_astro,
+        epoch_phot=epoch_phot,
+        target_col=target_col,
+        target_row=target_row,
+        tpf_cube=tpf_cube,
+        tpf_time_btjd=tpf_time,
+        tpf_quality=tpf_qual,
+        diff_image=diff_img,
+        neighbor_pixel_offsets=nb_offsets,
+        host_summary=host_summary,
+        warnings=warnings,
+    )
+
+
 def run_vetting_gauntlet_for_candidate(
     tic_id: int,
     t0_btjd: float,
@@ -156,27 +597,40 @@ def run_vetting_gauntlet_for_candidate(
     host_logg: float = 4.4,
     host_teff_k: float = 5770.0,
     rho_star_cgs: float = RHO_SUN_CGS,
+    rho_star_err_cgs: float | None = None,
     parallax_mas: float = 10.0,
     ruwe: float | None = None,
     hgca_chi2: float | None = None,
+    grvs_mag: float | None = None,
+    rv_scatter_kms: float | None = None,
     gaia_source_id: int | None = None,
     time_btjd: Sequence[float] | np.ndarray | None = None,
     flux: Sequence[float] | np.ndarray | None = None,
     flux_err: Sequence[float] | np.ndarray | None = None,
     quality: Sequence[int] | np.ndarray | None = None,
+    sap_bkg: Sequence[float] | np.ndarray | None = None,
+    pos_corr1: Sequence[float] | np.ndarray | None = None,
+    pos_corr2: Sequence[float] | np.ndarray | None = None,
+    tpf_cube: np.ndarray | None = None,
+    tpf_time_btjd: Sequence[float] | np.ndarray | None = None,
+    tpf_quality: Sequence[int] | np.ndarray | None = None,
+    target_col: float = 5.0,
+    target_row: float = 5.0,
     ccd_events: Sequence[instrumental.CcdEvent] | None = None,
     camera: int = 1,
     ccd: int = 1,
     gaia_neighbors: Sequence[GaiaNeighbor] | None = None,
+    queried_cone_arcsec: float | None = None,
     epoch_rv: GaiaEpochRV | None = None,
     epoch_astro: GaiaEpochAstrometry | None = None,
     epoch_phot: GaiaEpochPhotometry | None = None,
     archive_client: ArchiveClient | None = None,
     vizier_rows_by_catalog: dict[str, list[dict[str, Any]]] | None = None,
     allow_evolved: bool = False,
+    has_high_res_imaging: bool = False,
     cfg: config.PipelineConfig | None = None,
 ) -> tuple[list[CheckResult], physics.PeriodPosteriorResult]:
-    """Execute deterministic Phase 3a + Phase 3b vetting checks."""
+    """Execute deterministic Phase 3a + Phase 3b vetting checks with full telemetry."""
     cfg = cfg or config.PipelineConfig()
     vet_cfg = cfg.vetting
     has_photometry = time_btjd is not None and flux is not None
@@ -191,15 +645,21 @@ def run_vetting_gauntlet_for_candidate(
         fe_arr = np.asarray(flux_err, dtype=float) if flux_err is not None else np.full_like(t_arr, 5e-4)
         q_arr = np.asarray(quality, dtype=np.int64) if quality is not None else np.zeros(t_arr.size, dtype=np.int64)
 
+    r_sat = instrumental.check_saturated_star_guard(tmag=tmag)
+    is_sat = bool(r_sat.metrics.get("is_saturated", False))
+
     results: list[CheckResult] = [
         instrumental.check_quality_and_pointing(
             time_btjd=t_arr,
             t0_btjd=t0_btjd,
             duration_hours=duration_hours,
             quality=q_arr,
+            sap_bkg=sap_bkg,
+            pos_corr1=pos_corr1,
+            pos_corr2=pos_corr2,
             cfg=vet_cfg,
         ),
-        instrumental.check_saturated_star_guard(tmag=tmag),
+        r_sat,
         instrumental.check_asteroid_crossing(
             t0_btjd=t0_btjd,
             target_tmag=tmag,
@@ -228,6 +688,7 @@ def run_vetting_gauntlet_for_candidate(
         observed_depth_ppm=depth_ppm,
         neighbors=neighbors_list,
         target_source_id=gaia_source_id,
+        queried_cone_arcsec=queried_cone_arcsec,
         cfg=vet_cfg,
     )
     results.append(r_blend)
@@ -237,6 +698,31 @@ def run_vetting_gauntlet_for_candidate(
         neighbors=neighbors_list,
         target_source_id=gaia_source_id,
     )
+
+    centroid_sigma: float | None = None
+    if tpf_cube is not None and tpf_time_btjd is not None:
+        prf = pixel_vet.load_tess_prf_model(
+            camera=camera,
+            ccd=ccd,
+            col_pix=target_col,
+            row_pix=target_row,
+            sector=sector if sector > 0 else None,
+        )
+        r_dia = pixel_vet.compute_difference_image_centroid(
+            flux_cube=np.asarray(tpf_cube, dtype=float),
+            time_btjd=tpf_time_btjd,
+            t0_btjd=t0_btjd,
+            duration_hours=duration_hours,
+            target_col=target_col,
+            target_row=target_row,
+            quality=tpf_quality,
+            prf_model=prf,
+            is_saturated=is_sat,
+            cfg=vet_cfg,
+        )
+        results.append(r_dia)
+        cs = r_dia.metrics.get("centroid_offset_sigma")
+        centroid_sigma = float(cs) if cs is not None else None
 
     if has_photometry:
         r_morph = physics.fit_transit_morphology(
@@ -262,16 +748,35 @@ def run_vetting_gauntlet_for_candidate(
         b_fit = 0.2
         t14_fit = float(duration_hours)
         rp_fit = float(k_fit * host_radius_rsun * (R_SUN_M / R_JUP_M))
+        rp_err_est = float(rp_fit * (max(host_radius_err_rsun, 0.0) / max(host_radius_rsun, 1e-6)))
         v_shaped = False
         r_morph = CheckResult(
             name="transit_fit_morphology",
             status="WARN",
             score=0.5,
-            metrics={"t0_btjd": float(t0_btjd), "duration_hours": t14_fit, "depth_ppm": float(depth_ppm), "rp_rjup": rp_fit, "chi2_reduced": None},
-            explanation="Photometry absent; analytical radius estimate.",
+            metrics={
+                "t0_btjd": float(t0_btjd),
+                "duration_hours": t14_fit,
+                "depth_ppm": float(depth_ppm),
+                "k_ratio": k_fit,
+                "impact_parameter_b": b_fit,
+                "rp_rjup": rp_fit,
+                "rp_err_rjup": rp_err_est,
+                "dilution_factor": float(dilution_factor),
+                "v_shaped": False,
+                "asymmetry_sigma": 0.0,
+                "chi2_reduced": None,
+            },
+            explanation=(
+                "Photometry absent; skipped Mandel-Agol fit and estimated "
+                f"Rp={rp_fit:.2f} R_J analytically from depth_ppm={depth_ppm:.0f}."
+            ),
         )
     results.append(r_morph)
 
+    eff_rho_err = (
+        float(rho_star_err_cgs) if rho_star_err_cgs is not None else 0.1 * float(rho_star_cgs)
+    )
     period_post, r_period = physics.compute_period_posterior(
         t14_hours=t14_fit,
         t14_err_hours=max(0.5, 0.05 * t14_fit),
@@ -279,7 +784,7 @@ def run_vetting_gauntlet_for_candidate(
         k=k_fit,
         b_est=b_fit,
         rho_star_cgs=rho_star_cgs,
-        rho_star_err_cgs=0.1 * float(rho_star_cgs),
+        rho_star_err_cgs=eff_rho_err,
         observed_times_btjd=t_arr,
         quality=q_arr,
         t0_btjd=t0_btjd,
@@ -297,7 +802,7 @@ def run_vetting_gauntlet_for_candidate(
         physics.check_rho_star_consistency(
             rho_star_transit_circ_cgs=rho_circ,
             rho_star_stellar_cgs=rho_star_cgs,
-            rho_star_stellar_err_cgs=0.1 * float(rho_star_cgs),
+            rho_star_stellar_err_cgs=eff_rho_err,
         )
     )
     r_sec = physics.check_secondary_eclipse(
@@ -321,6 +826,8 @@ def run_vetting_gauntlet_for_candidate(
         epoch_rv=epoch_rv,
         period_posterior=period_post,
         host_mass_msun=host_mass_msun,
+        rv_scatter_kms=rv_scatter_kms,
+        grvs_mag=grvs_mag,
     )
     results.append(r_grv)
     results.append(
@@ -334,6 +841,17 @@ def run_vetting_gauntlet_for_candidate(
             rv_rules_out_sb2=(r_grv.status == "PASS"),
         )
     )
+    if epoch_phot is not None:
+        results.append(
+            gaia_vet.check_gaia_epoch_photometry(
+                epoch_phot=epoch_phot,
+                t0_btjd=t0_btjd,
+                duration_hours=t14_fit,
+                depth_ppm=depth_ppm,
+                period_posterior=period_post,
+            )
+        )
+
     sec_snr = r_sec.metrics.get("max_secondary_snr")
     results.append(
         fpp.compute_period_marginalized_fpp(
@@ -350,6 +868,8 @@ def run_vetting_gauntlet_for_candidate(
             dilution_factor=dilution_factor,
             secondary_snr=float(sec_snr) if sec_snr is not None else None,
             v_shaped=v_shaped,
+            has_high_res_imaging=has_high_res_imaging,
+            centroid_offset_sigma=centroid_sigma,
             rp_rjup=rp_fit,
         )
     )
@@ -367,31 +887,153 @@ def run_vetting_gauntlet_for_candidate(
     return results, period_post
 
 
+def build_chromaticity_and_packet_summaries(
+    depth_ppm: float,
+    host_teff_k: float,
+    checks: Sequence[CheckResult],
+    telemetry: CandidateTelemetry | None = None,
+) -> tuple[list[dossier_mod.ChromaticityPrediction], dict[str, MetricValue], dict[str, float], str]:
+    """Compute chromaticity table, flat Skeptic host/chromaticity summaries & archival exclusion summary."""
+    morph_chk = next((c for c in checks if c.name == "transit_fit_morphology"), None)
+    b_fit = float(morph_chk.metrics.get("impact_parameter_b") or 0.3) if morph_chk else 0.3
+    chrom = dossier_mod.compute_chromaticity_predictions(
+        depth_ppm=depth_ppm,
+        host_teff_k=host_teff_k,
+        impact_parameter_b=b_fit,
+    )
+    g_pred = next((c for c in chrom if c.band_name == "g'"), None)
+    z_pred = next((c for c in chrom if c.band_name == "z'"), None)
+    chrom_summary: dict[str, float] = {}
+    if g_pred is not None:
+        chrom_summary["g_planet_ppm"] = float(g_pred.planet_depth_ppm)
+        chrom_summary["g_eb_ppm"] = float(g_pred.eb_depth_ppm)
+        chrom_summary["g_discriminator"] = float(g_pred.delta_depth_over_depth)
+    if z_pred is not None:
+        chrom_summary["z_planet_ppm"] = float(z_pred.planet_depth_ppm)
+        chrom_summary["z_eb_ppm"] = float(z_pred.eb_depth_ppm)
+        chrom_summary["z_discriminator"] = float(z_pred.delta_depth_over_depth)
+    if g_pred is not None and z_pred is not None:
+        chrom_summary["gz_eb_color_ppm"] = float(abs(z_pred.eb_depth_ppm - g_pred.eb_depth_ppm))
+
+    host_summary: dict[str, MetricValue] = dict(telemetry.host_summary) if telemetry else {}
+    tmag_val = float(telemetry.tmag) if telemetry else 10.0
+    surveys = recommended_archives_for_target(target_mag=tmag_val, observed_depth_ppm=depth_ppm)
+    survey_names = ", ".join(s.name for s in surveys[:4]) if surveys else "None unsaturated/sensitive"
+    arch_summary = f"SNR-aware archives (T={tmag_val:.2f}, d={depth_ppm:.0f} ppm): {survey_names}"
+    return chrom, host_summary, chrom_summary, arch_summary
+
+
 def render_candidate_dossier_bundle(
     dossier: dossier_mod.DossierData,
     output_dir: str | Path,
+    time_btjd: Sequence[float] | np.ndarray | None = None,
+    raw_flux: Sequence[float] | np.ndarray | None = None,
+    detrended_flux: Sequence[float] | np.ndarray | None = None,
+    flux_err: Sequence[float] | np.ndarray | None = None,
+    model_flux: Sequence[float] | np.ndarray | None = None,
+    quality: Sequence[int] | np.ndarray | None = None,
+    diff_image: np.ndarray | None = None,
+    target_col: float = 5.0,
+    target_row: float = 5.0,
+    centroid_col: float | None = None,
+    centroid_row: float | None = None,
+    centroid_err_col: float = 0.05,
+    centroid_err_row: float = 0.05,
+    gaia_neighbors: Sequence[GaiaNeighbor] = (),
+    neighbor_pixel_offsets: Sequence[tuple[float, float]] | None = None,
+    period_posterior: physics.PeriodPosteriorResult | None = None,
+    p_circular_days: float | None = None,
 ) -> dict[str, str]:
-    """Render 4-panel PNG, HTML/MD dossier, and ExoFOP/RNAAS exports."""
+    """Render populated 4-panel PNG, HTML/MD dossier, and ExoFOP/RNAAS exports."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     png_name = f"{dossier.candidate_id}_4panel.png"
+
+    # Extract real DIA centroid + Gaia DR4 companion mass upper limits from check metrics
+    dia_chk = next((c for c in dossier.checks if c.name == "difference_image_centroid"), None)
+    if dia_chk is not None:
+        if centroid_col is None and dia_chk.metrics.get("centroid_col") is not None:
+            centroid_col = float(dia_chk.metrics["centroid_col"])  # type: ignore[arg-type]
+        if centroid_row is None and dia_chk.metrics.get("centroid_row") is not None:
+            centroid_row = float(dia_chk.metrics["centroid_row"])  # type: ignore[arg-type]
+        if dia_chk.metrics.get("target_col") is not None:
+            target_col = float(dia_chk.metrics["target_col"])  # type: ignore[arg-type]
+        if dia_chk.metrics.get("target_row") is not None:
+            target_row = float(dia_chk.metrics["target_row"])  # type: ignore[arg-type]
+
+    rv_chk = next((c for c in dossier.checks if c.name == "gaia_epoch_rv"), None)
+    astro_chk = next((c for c in dossier.checks if c.name == "gaia_epoch_astrometry"), None)
+    rv_upper_ms = 200.0
+    if rv_chk is not None and rv_chk.metrics.get("rv_scatter_kms") is not None:
+        scat_kms = float(rv_chk.metrics["rv_scatter_kms"])  # type: ignore[arg-type]
+        rv_upper_ms = max(25.0, scat_kms * 1000.0 * math.sqrt(2.0))
+    astro_a0_mas = 0.25
+    if astro_chk is not None and astro_chk.metrics.get("ruwe") is not None:
+        ruwe_v = float(astro_chk.metrics["ruwe"])  # type: ignore[arg-type]
+        astro_a0_mas = max(0.10, 0.20 * max(ruwe_v, 1.0))
+
+    if p_circular_days is None and period_posterior is not None:
+        try:
+            rho_chk = next((c for c in dossier.checks if c.name == "rho_star_consistency"), None)
+            morph_chk = next((c for c in dossier.checks if c.name == "transit_fit_morphology"), None)
+            rho_s = float(rho_chk.metrics.get("rho_star_stellar_cgs") or RHO_SUN_CGS) if rho_chk else RHO_SUN_CGS
+            k_s = float(morph_chk.metrics.get("k_ratio") or math.sqrt(max(dossier.depth_ppm * 1e-6, 1e-6))) if morph_chk else 0.1
+            b_s = float(morph_chk.metrics.get("impact_parameter_b") or 0.2) if morph_chk else 0.2
+            p_circular_days = physics.estimate_period_from_duration(
+                t14_hours=dossier.duration_hours,
+                rho_star_cgs=rho_s,
+                k=k_s,
+                b=b_s,
+            )
+        except Exception:  # pylint: disable=broad-except
+            p_circular_days = period_posterior.p50_days
+
+    mass_curve = dossier_mod.compute_companion_mass_limit_curve(
+        host_mass_msun=dossier.host_mass_msun,
+        parallax_mas=dossier.parallax_mas,
+        rv_upper_semi_amp_ms=rv_upper_ms,
+        astro_upper_a0_mas=astro_a0_mas,
+        archival_summary=dossier.archival_summary,
+    )
+
     png_path = dossier_mod.render_four_panel_png(
         output_path=out_dir / png_name,
         candidate_id=dossier.candidate_id,
         t0_btjd=dossier.t0_btjd,
         duration_hours=dossier.duration_hours,
         depth_ppm=dossier.depth_ppm,
-        mass_limit_curve=dossier_mod.compute_companion_mass_limit_curve(
-            host_mass_msun=dossier.host_mass_msun,
-            parallax_mas=dossier.parallax_mas,
-            archival_summary=dossier.archival_summary,
-        ),
+        time_btjd=time_btjd,
+        raw_flux=raw_flux,
+        detrended_flux=detrended_flux,
+        flux_err=flux_err,
+        model_flux=model_flux,
+        quality=quality,
+        diff_image=diff_image,
+        target_col=target_col,
+        target_row=target_row,
+        centroid_col=centroid_col,
+        centroid_row=centroid_row,
+        centroid_err_col=centroid_err_col,
+        centroid_err_row=centroid_err_row,
+        gaia_neighbors=gaia_neighbors,
+        neighbor_pixel_offsets=neighbor_pixel_offsets,
+        period_posterior=period_posterior,
+        p_circular_days=p_circular_days,
+        duotransit_aliases=dossier.duotransit_aliases_days,
+        mass_limit_curve=mass_curve,
     )
     chrom = dossier.chromaticity or dossier_mod.compute_chromaticity_predictions(
         depth_ppm=dossier.depth_ppm,
         host_teff_k=dossier.host_teff_k,
     )
-    enriched = dossier.model_copy(update={"four_panel_png_path": png_name, "chromaticity": chrom})
+    enriched = dossier.model_copy(
+        update={
+            "four_panel_png_path": png_name,
+            "chromaticity": chrom,
+            "created_utc": dossier.created_utc
+            or datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        }
+    )
     rendered = dossier_mod.build_candidate_dossier(enriched, out_dir, png_filename=png_name)
     exofop_path = out_dir / f"{enriched.candidate_id}_exofop.txt"
     exofop_path.write_text(templates.render_exofop_submission(enriched), encoding="utf-8")

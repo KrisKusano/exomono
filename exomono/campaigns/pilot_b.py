@@ -20,12 +20,15 @@ from exomono import config
 from exomono.agent.protocol import build_skeptic_packet
 from exomono.agent.skeptic import run_skeptic_review
 from exomono.campaigns.pipeline_steps import (
+    build_chromaticity_and_packet_summaries,
+    gather_candidate_telemetry,
     persist_vetting_results_for_candidate,
     render_candidate_dossier_bundle,
     run_vetting_gauntlet_for_candidate,
 )
+from exomono.constants import RHO_SUN_CGS
 from exomono.data import gaia_dr4, tess
-from exomono.data.archives import ArchiveClient
+from exomono.data.archives import VIZIER_ASU_FALLBACK_URL, ArchiveClient
 from exomono.detect import detrend, matched_filter
 from exomono.report.dossier import DossierData, build_triage_index_html
 from exomono.storage import cache_manager, db
@@ -57,7 +60,10 @@ class ModeBTarget(BaseModel):
     logg: float
     radius_rsun: float = 1.0
     mass_msun: float = 1.0
+    rho_star_cgs: float | None = None
     teff_k: float = 5778.0
+    parallax_mas: float | None = None
+    gaia_source_id: int | None = None
     n_sectors: int = 0
     sectors: list[int] = Field(default_factory=list)
 
@@ -90,6 +96,8 @@ class PilotBEngineeringReport(BaseModel):
     n_scrambled_hits: int
     empirical_far_inverted_per_star: float
     empirical_far_scrambled_per_star: float
+    empirical_far_inverted_at_calibrated: float = 0.0
+    empirical_far_scrambled_at_calibrated: float = 0.0
     calibrated_min_snr_blind: float
     completeness_png_path: str | None = None
 
@@ -100,6 +108,8 @@ class PilotBSweepCandidate(BaseModel):
     candidate_id: str
     tic_id: int
     sector: int
+    camera: int = 1
+    ccd: int = 1
     t0_btjd: float
     duration_hours: float
     depth_ppm: float
@@ -115,6 +125,7 @@ class PilotBSweepReport(BaseModel):
 
     created_utc: str
     selection_bias_note: str = MODE_B_SELECTION_BIAS_NOTE
+    min_snr_used: float = 7.5
     n_targets: int
     n_lightcurves_scanned: int
     n_raw_dip_events: int
@@ -138,6 +149,60 @@ def pilot_b_extended_configs() -> tuple[config.DetrendConfig, config.MatchedFilt
     return det_cfg, mf_cfg
 
 
+def _parse_asu_tsv_rows(text: str) -> list[dict[str, str]]:
+    if "QUERY_STATUS=ERROR" in text:
+        return []
+    lines = [ln for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
+    if len(lines) < 3:
+        return []
+    headers = [h.strip() for h in lines[0].split("\t")]
+    out: list[dict[str, str]] = []
+    for row_line in lines[2:]:
+        if row_line.startswith("---"):
+            continue
+        vals = [v.strip() for v in row_line.split("\t")]
+        if len(vals) == len(headers):
+            out.append(dict(zip(headers, vals)))
+    return out
+
+
+def _fetch_mast_tic_row(
+    ra_deg: float,
+    dec_deg: float,
+    source_id: int | None,
+    http_client: httpx.Client,
+) -> dict[str, Any] | None:
+    """Query MAST `Mast.Catalogs.Tic.Cone` around `(ra_deg, dec_deg)` for real TIC parameters."""
+    req = {
+        "service": "Mast.Catalogs.Tic.Cone",
+        "params": {"ra": float(ra_deg), "dec": float(dec_deg), "radius": 5.0 / 3600.0},
+        "format": "json",
+        "pagesize": 10,
+        "page": 1,
+    }
+    resp = http_client.post(gaia_dr4.MAST_INVOKE_URL, data={"request": json.dumps(req)})
+    resp.raise_for_status()
+    data = resp.json().get("data", [])
+    if not data:
+        return None
+    if source_id is not None:
+        sid_str = str(int(source_id))
+        for r in data:
+            if str(r.get("GAIA") or "").strip() == sid_str:
+                return r
+    return data[0]
+
+
+def _opt_float(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        fv = float(val)
+        return fv if math.isfinite(fv) else None
+    except (TypeError, ValueError):
+        return None
+
+
 def select_mode_b_targets(
     max_targets: int = 25,
     max_tmag: float = 11.0,
@@ -150,67 +215,111 @@ def select_mode_b_targets(
     http_client: httpx.Client | None = None,
     offline: bool = False,
 ) -> tuple[list[ModeBTarget], list[str]]:
-    """Prioritize bright (T<=11), dwarf/subgiant (logg>=3.5), multi-sector, non-TOI/CTOI targets."""
+    """Query MAST/VizieR TIC v8.2 (`IV/39/tic82`) for bright dwarfs/subgiants (`T<=11`, `logg>=3.5`), >=3 sectors, non-TOI/CTOI."""
     warnings: list[str] = []
     rows: list[dict[str, Any]] = []
     if supplied_rows is not None:
         rows = list(supplied_rows)
     elif not offline:
-        # Query bright dwarfs (logg >= min_logg, G <= max_tmag) in TESS Northern CVZ via Gaia DR4
+        # Query TIC v8.2 via CfA ASU-TSV across TESS Northern/Southern CVZ cones (excluding crowded LMC)
+        cvz_fields = ((270.0, 66.56), (258.0, 68.5), (282.0, 64.5), (98.0, -70.0))
+        owns_http = http_client is None
+        h_cli = http_client or httpx.Client(timeout=15.0)
         try:
-            with gaia_dr4.GaiaDR4Client(http_client=http_client, timeout_sec=15.0) as g_cli:
-                g_rows = g_cli.query_adql(
-                    f"SELECT TOP {max(20, max_targets * 3)} source_id, ra, dec, "
-                    f"phot_g_mean_mag, logg, teff "
-                    f"FROM gaiadr4.gaia_source "
-                    f"WHERE ra BETWEEN 255.0 AND 285.0 AND dec BETWEEN 58.0 AND 74.0 "
-                    f"AND phot_g_mean_mag BETWEEN 6.0 AND {float(max_tmag)} "
-                    f"AND logg >= {float(min_logg)}"
-                )
-            for gr in g_rows:
-                if len(rows) >= max_targets * 2:
+            for ra_f, dec_f in cvz_fields:
+                if len(rows) >= max(40, max_targets * 3):
                     break
-                tid = gaia_dr4.resolve_tic_id(
-                    source_id=int(gr["source_id"]),
-                    ra_deg=float(gr["ra"]),
-                    dec_deg=float(gr["dec"]),
-                    http_client=http_client,
-                )
-                if tid is not None:
-                    rows.append(
-                        {
-                            "ID": tid,
-                            "ra": float(gr["ra"]),
-                            "dec": float(gr["dec"]),
-                            "Tmag": float(gr["phot_g_mean_mag"]),
-                            "logg": float(gr["logg"]),
-                            "Teff": float(gr.get("teff") or 5778.0),
-                            "objType": "STAR",
-                        }
+                coord_str = f"{ra_f:.2f} {dec_f:+.2f}"
+                try:
+                    resp = h_cli.get(
+                        VIZIER_ASU_FALLBACK_URL,
+                        params={
+                            "-source": "IV/39/tic82",
+                            "-c": coord_str,
+                            "-c.rd": "1.8",
+                            "-out.max": str(max(40, max_targets * 2)),
+                            "-out": "TIC,RAJ2000,DEJ2000,Tmag,logg,Rad,Mass,rho,Teff,Plx,GAIA,S/G,Disp",
+                            "Tmag": f"6.0..{float(max_tmag):.2f}",
+                            "logg": f">={float(min_logg):.2f}",
+                        },
                     )
-        except Exception as exc:  # pylint: disable=broad-except
-            warnings.append(f"Gaia DR4 CVZ Mode B target query failed: {exc}")
+                    resp.raise_for_status()
+                    for tr in _parse_asu_tsv_rows(resp.text):
+                        sg = str(tr.get("S/G") or "STAR").upper()
+                        disp = str(tr.get("Disp") or "").upper()
+                        if disp == "DUPLICATE" or sg == "GALAXY":
+                            continue
+                        rows.append(
+                            {
+                                "ID": tr.get("TIC"),
+                                "ra": tr.get("RAJ2000"),
+                                "dec": tr.get("DEJ2000"),
+                                "Tmag": tr.get("Tmag"),
+                                "logg": tr.get("logg"),
+                                "rad": tr.get("Rad"),
+                                "mass": tr.get("Mass"),
+                                "rho": tr.get("rho"),
+                                "Teff": tr.get("Teff"),
+                                "plx": tr.get("Plx"),
+                                "GAIA": tr.get("GAIA"),
+                                "objType": sg or "STAR",
+                            }
+                        )
+                except Exception as exc:  # pylint: disable=broad-except
+                    warnings.append(f"TIC v8.2 query warning at ({ra_f}, {dec_f}): {exc}")
+
+            # Fallback if VizieR TIC v8.2 mirror is unreachable/down: seed bright CVZ coordinates
+            # from Gaia DR4 and resolve exact MAST TIC records via Mast.Catalogs.Tic.Cone.
+            if not rows:
+                try:
+                    with gaia_dr4.GaiaDR4Client(http_client=h_cli, timeout_sec=15.0) as g_cli:
+                        g_rows = g_cli.query_adql(
+                            f"SELECT TOP {max(20, max_targets * 3)} source_id, ra, dec "
+                            f"FROM gaiadr4.gaia_source "
+                            f"WHERE ra BETWEEN 255.0 AND 285.0 AND dec BETWEEN 58.0 AND 74.0 "
+                            f"AND phot_g_mean_mag BETWEEN 6.0 AND {float(max_tmag) + 0.5:.2f} "
+                            f"AND logg >= {float(min_logg):.2f}"
+                        )
+                    for gr in g_rows:
+                        if len(rows) >= max(25, max_targets * 2):
+                            break
+                        try:
+                            mr = _fetch_mast_tic_row(
+                                float(gr["ra"]),
+                                float(gr["dec"]),
+                                int(gr["source_id"]),
+                                h_cli,
+                            )
+                            if mr is not None:
+                                rows.append(mr)
+                        except Exception:  # pylint: disable=broad-except
+                            continue
+                except Exception as exc:  # pylint: disable=broad-except
+                    warnings.append(f"MAST TIC Cone CVZ fallback failed: {exc}")
+        finally:
+            if owns_http:
+                h_cli.close()
 
     selected: list[ModeBTarget] = []
     seen_tics: set[int] = set()
     pred_fn = sector_predictor or tess.predict_tess_sectors
     own_a = archive_client is None and not offline and known_toi_tics is None
-    a_cli = archive_client or (ArchiveClient(timeout_sec=12.0) if own_a else None)
+    a_cli = archive_client or (ArchiveClient(timeout_sec=5.0) if own_a else None)
 
     try:
         for r in rows:
             if len(selected) >= max_targets:
                 break
             try:
-                tic = int(r.get("ID") or r.get("tic_id") or 0)
-                tmag = float(r["Tmag"]) if r.get("Tmag") is not None else float(r.get("tmag") or 99.0)
-                logg = float(r["logg"]) if r.get("logg") is not None else float(r.get("host_logg") or 0.0)
-                ra = float(r.get("ra") if r.get("ra") is not None else r.get("ra_deg"))
-                dec = float(r.get("dec") if r.get("dec") is not None else r.get("dec_deg"))
+                tic = int(r.get("ID") or r.get("tic_id") or r.get("TIC") or 0)
+                tmag = _opt_float(r.get("Tmag") if r.get("Tmag") is not None else r.get("tmag"))
+                logg = _opt_float(r.get("logg") if r.get("logg") is not None else r.get("host_logg"))
+                ra = _opt_float(r.get("ra") if r.get("ra") is not None else r.get("ra_deg"))
+                dec = _opt_float(r.get("dec") if r.get("dec") is not None else r.get("dec_deg"))
             except (TypeError, ValueError):
                 continue
 
-            if tic <= 0 or tic in seen_tics:
+            if tic <= 0 or tic in seen_tics or tmag is None or logg is None or ra is None or dec is None:
                 continue
             obj_type = str(r.get("objType") or "STAR").upper()
             if obj_type != "STAR":
@@ -235,6 +344,24 @@ def select_mode_b_targets(
                 except Exception as exc:  # pylint: disable=broad-except
                     warnings.append(f"TOI/CTOI exclusion check warning for TIC {tic}: {exc}")
 
+            rad_val = _opt_float(r.get("rad") if r.get("rad") is not None else r.get("radius_rsun")) or 1.0
+            mass_val = _opt_float(r.get("mass") if r.get("mass") is not None else r.get("mass_msun")) or 1.0
+            rho_solar = _opt_float(r.get("rho"))
+            rho_cgs = (
+                rho_solar * RHO_SUN_CGS
+                if rho_solar is not None and rho_solar > 0.0
+                else (mass_val / max(rad_val, 0.1) ** 3) * RHO_SUN_CGS
+            )
+            teff_val = _opt_float(r.get("Teff") if r.get("Teff") is not None else r.get("teff_k")) or 5778.0
+            plx_val = _opt_float(r.get("plx") if r.get("plx") is not None else r.get("parallax_mas"))
+            gaia_id: int | None = None
+            raw_g = r.get("GAIA") or r.get("gaia_source_id")
+            if raw_g not in (None, ""):
+                try:
+                    gaia_id = int(str(raw_g).strip())
+                except (TypeError, ValueError):
+                    gaia_id = None
+
             seen_tics.add(tic)
             selected.append(
                 ModeBTarget(
@@ -243,9 +370,12 @@ def select_mode_b_targets(
                     dec_deg=dec,
                     tmag=tmag,
                     logg=logg,
-                    radius_rsun=float(r.get("rad") or r.get("radius_rsun") or 1.0),
-                    mass_msun=float(r.get("mass") or r.get("mass_msun") or 1.0),
-                    teff_k=float(r.get("Teff") or r.get("teff_k") or 5778.0),
+                    radius_rsun=rad_val,
+                    mass_msun=mass_val,
+                    rho_star_cgs=rho_cgs,
+                    teff_k=teff_val,
+                    parallax_mas=plx_val,
+                    gaia_source_id=gaia_id,
                     n_sectors=len(secs),
                     sectors=secs,
                 )
@@ -300,12 +430,46 @@ def _render_completeness_png(
     return output_path
 
 
+def _draw_gap_safe_t0(
+    base_t: np.ndarray,
+    dur_d: float,
+    rng: np.random.Generator,
+) -> float:
+    """Sample an injection epoch `t0` with >=50% quiet in-transit cadence & wing coverage."""
+    span = float(base_t[-1] - base_t[0])
+    margin = max(0.5 * dur_d + 1.0, min(0.15 * span, 2.0))
+    lo = float(base_t[0]) + margin
+    hi = float(base_t[-1]) - margin
+    if hi <= lo:
+        return float(0.5 * (base_t[0] + base_t[-1]))
+
+    diffs = np.diff(base_t)
+    pos_diffs = diffs[diffs > 0.0]
+    cad_days = float(np.median(pos_diffs)) if pos_diffs.size > 0 else (1.0 / 48.0)
+    expected_in = max(4.0, dur_d / max(cad_days, 1e-4))
+    min_in_pts = max(4, int(0.5 * expected_in))
+
+    best_t0 = float(0.5 * (lo + hi))
+    best_cov = -1
+    for _ in range(35):
+        cand = float(rng.uniform(lo, hi))
+        n_in = int(np.sum((base_t >= cand - 0.5 * dur_d) & (base_t <= cand + 0.5 * dur_d)))
+        n_left = int(np.sum((base_t >= cand - 1.5 * dur_d) & (base_t < cand - 0.5 * dur_d)))
+        n_right = int(np.sum((base_t > cand + 0.5 * dur_d) & (base_t <= cand + 1.5 * dur_d)))
+        if n_in >= min_in_pts and n_left >= 4 and n_right >= 4:
+            return cand
+        if n_left >= 3 and n_right >= 3 and n_in > best_cov:
+            best_cov = n_in
+            best_t0 = cand
+    return best_t0
+
+
 def run_engineering_pilot(
     lightcurves: Sequence[tuple[np.ndarray, np.ndarray]],
     output_dir: str | Path,
     durations_grid_hours: Sequence[float] = (4.0, 8.0, 16.0, 24.0, 36.0, 48.0),
     depths_grid_ppm: Sequence[float] = (500.0, 1500.0, 4000.0, 10000.0, 15000.0),
-    n_trials_per_cell: int = 3,
+    n_trials_per_cell: int = 5,
     target_far_per_star: float = 1e-3,
     seed: int = 42,
 ) -> PilotBEngineeringReport:
@@ -321,7 +485,6 @@ def run_engineering_pilot(
     ]
     max_ratio = max(ratios) if ratios else 1.0
 
-    # Prepare clean baseline curves for injection & FAR audit
     clean_lcs: list[tuple[np.ndarray, np.ndarray]] = []
     for raw_t, raw_f in lightcurves:
         t = np.asarray(raw_t, dtype=float)
@@ -338,8 +501,8 @@ def run_engineering_pilot(
 
     # 1. Empirical FAR audit: inverted-flux AND time-scrambled light curves
     detrended_pairs: list[tuple[np.ndarray, np.ndarray]] = []
-    n_inv_hits = 0
-    n_scr_hits = 0
+    inv_hit_snrs: list[float] = []
+    scr_hit_snrs: list[float] = []
     for t, f in clean_lcs:
         det = detrend.detrend_lightcurve(t, f, cfg=det_cfg)
         detrended_pairs.append((det.time_btjd, det.detrended_flux))
@@ -349,7 +512,7 @@ def run_engineering_pilot(
             cfg=mf_cfg,
             min_snr=mf_cfg.min_snr_blind,
         )
-        n_inv_hits += len(inv_hits)
+        inv_hit_snrs.extend(h.snr_red for h in inv_hits)
 
         scrambled_flux = det.detrended_flux[rng.permutation(det.detrended_flux.size)]
         scr_hits = matched_filter.scan_single_transits(
@@ -358,7 +521,7 @@ def run_engineering_pilot(
             cfg=mf_cfg,
             min_snr=mf_cfg.min_snr_blind,
         )
-        n_scr_hits += len(scr_hits)
+        scr_hit_snrs.extend(h.snr_red for h in scr_hits)
 
     cal_snr = matched_filter.calibrate_empirical_threshold(
         detrended_pairs,
@@ -366,6 +529,10 @@ def run_engineering_pilot(
         target_far_per_star=target_far_per_star,
         min_floor_snr=mf_cfg.min_snr_blind,
     )
+    n_inv_hits = len(inv_hit_snrs)
+    n_scr_hits = len(scr_hit_snrs)
+    n_inv_cal = sum(1 for s in inv_hit_snrs if s > cal_snr)
+    n_scr_cal = sum(1 for s in scr_hit_snrs if s > cal_snr)
 
     # 2. Identical-pipeline injection-recovery across duration (4-48 h) x depth (500-15000 ppm)
     cells: list[CompletenessCell] = []
@@ -376,12 +543,7 @@ def run_engineering_pilot(
             snrs: list[float] = []
             for trial in range(n_trials_per_cell):
                 base_t, base_f = clean_lcs[trial % len(clean_lcs)]
-                span = float(base_t[-1] - base_t[0])
-                margin = max(0.5 * dur_d + 1.0, 0.15 * span)
-                if base_t[-1] - margin <= base_t[0] + margin:
-                    t0_inj = float(0.5 * (base_t[0] + base_t[-1]))
-                else:
-                    t0_inj = float(rng.uniform(base_t[0] + margin, base_t[-1] - margin))
+                t0_inj = _draw_gap_safe_t0(base_t, dur_d, rng)
                 inj_f = matched_filter.inject_trapezoid_transit(
                     base_t,
                     base_f,
@@ -437,6 +599,8 @@ def run_engineering_pilot(
         n_scrambled_hits=n_scr_hits,
         empirical_far_inverted_per_star=float(n_inv_hits / n_lcs),
         empirical_far_scrambled_per_star=float(n_scr_hits / n_lcs),
+        empirical_far_inverted_at_calibrated=float(n_inv_cal / n_lcs),
+        empirical_far_scrambled_at_calibrated=float(n_scr_cal / n_lcs),
         calibrated_min_snr_blind=float(cal_snr),
         completeness_png_path=str(png_path),
     )
@@ -451,7 +615,16 @@ def run_engineering_pilot(
         f"- **Selection Bias:** {report.selection_bias_note}",
         f"- **Expected Real Giant Yield:** {report.expected_yield_note}",
         f"- **Pipeline Config:** `DetrendConfig(max_duration_hours={report.detrend_max_duration_hours}, W={report.detrend_window_days:.1f} d)`, max bank ratio `r={report.max_duration_ratio_r:.3f}`",
-        f"- **Empirical FAR (Inverted / Scrambled):** `{report.empirical_far_inverted_per_star:.4e}` / `{report.empirical_far_scrambled_per_star:.4e}` per star (`calibrated_min_snr={report.calibrated_min_snr_blind:.2f}`)",
+        (
+            f"- **Empirical FAR (Baseline min_snr={mf_cfg.min_snr_blind:.1f}):** "
+            f"Inverted=`{report.empirical_far_inverted_per_star:.4e}`/star, "
+            f"Scrambled=`{report.empirical_far_scrambled_per_star:.4e}`/star"
+        ),
+        (
+            f"- **Calibrated Threshold:** `calibrated_min_snr={report.calibrated_min_snr_blind:.2f}` "
+            f"(Empirical FAR above threshold: Inverted=`{report.empirical_far_inverted_at_calibrated:.4e}`, "
+            f"Scrambled=`{report.empirical_far_scrambled_at_calibrated:.4e}`/star)"
+        ),
         "",
         "| Duration (h) | Depth (ppm) | Recovered / Trials | Completeness | Median SNR_red |",
         "| ---: | ---: | :---: | ---: | ---: |",
@@ -491,25 +664,66 @@ def stream_tess_s3_lightcurve(
     )
 
 
+def _resolve_sector_camera_ccd(
+    tgt: ModeBTarget,
+    sector: int,
+    vis_cache: dict[int, list[tess.TessSectorVisibility]],
+    pred_fn: Callable[[float, float], list[tess.TessSectorVisibility]],
+) -> tuple[int, int]:
+    """Look up true TESS (camera, ccd) for `(target, sector)` via `tess-point`."""
+    if tgt.tic_id not in vis_cache:
+        try:
+            vis_cache[tgt.tic_id] = pred_fn(tgt.ra_deg, tgt.dec_deg)
+        except Exception:  # pylint: disable=broad-except
+            vis_cache[tgt.tic_id] = []
+    for v in vis_cache[tgt.tic_id]:
+        if int(v.sector) == int(sector):
+            return int(v.camera), int(v.ccd)
+    if vis_cache[tgt.tic_id]:
+        return int(vis_cache[tgt.tic_id][0].camera), int(vis_cache[tgt.tic_id][0].ccd)
+    return 1, 1
+
+
 def run_scaled_ffi_sweep(
     targets: Sequence[ModeBTarget],
     output_dir: str | Path,
     cfg: config.PipelineConfig | None = None,
+    min_snr_blind: float | None = None,
     lc_fetcher: Callable[[ModeBTarget], list[tess.TessLightCurveData]] | None = None,
+    sector_predictor: Callable[[float, float], list[tess.TessSectorVisibility]] | None = None,
+    gaia_client: gaia_dr4.GaiaDR4Client | None = None,
     archive_client: ArchiveClient | None = None,
     offline: bool = False,
 ) -> PilotBSweepReport:
-    """Stream QLP/TGLC light curves, apply batch CCD coincidence check, vet, & build dossiers."""
+    """Stream QLP/TGLC light curves, apply real (camera, ccd) CCD coincidence check, vet, & build dossiers."""
     cfg = cfg or config.PipelineConfig()
     det_cfg, mf_cfg = pilot_b_extended_configs()
+    eff_min_snr = float(min_snr_blind) if min_snr_blind is not None else float(mf_cfg.min_snr_blind)
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     dossier_dir = out_dir / "pilot_b_dossiers"
     warnings: list[str] = []
 
-    raw_detections: list[tuple[ModeBTarget, tess.TessLightCurveData, detrend.DetrendResult, matched_filter.SingleTransitCandidate, np.ndarray, np.ndarray]] = []
+    raw_detections: list[
+        tuple[
+            ModeBTarget,
+            tess.TessLightCurveData,
+            detrend.DetrendResult,
+            matched_filter.SingleTransitCandidate,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray | None,
+            np.ndarray | None,
+            np.ndarray | None,
+            int,
+            int,
+        ]
+    ] = []
     ccd_events: list[instrumental.CcdEvent] = []
     n_lcs_scanned = 0
+    vis_cache: dict[int, list[tess.TessSectorVisibility]] = {}
+    pred_fn = sector_predictor or tess.predict_tess_sectors
 
     with db.ExoMonoDB(cfg.db_path) as store:
         cache = cache_manager.TieredCacheManager(
@@ -517,9 +731,11 @@ def run_scaled_ffi_sweep(
             db=store,
             max_bytes=int(cfg.cache_max_gb * 1024**3),
         )
-        t_cli = tess.TessClient(cache=cache) if lc_fetcher is None else None
+        t_cli = tess.TessClient(cache=cache) if (lc_fetcher is None or not offline) else None
+        own_g = gaia_client is None and not offline
+        g_cli = gaia_client or (gaia_dr4.GaiaDR4Client(cache=cache, timeout_sec=20.0) if not offline else None)
         own_a = archive_client is None and not offline
-        a_cli = archive_client or (ArchiveClient(timeout_sec=12.0) if own_a else None)
+        a_cli = archive_client or (ArchiveClient(timeout_sec=5.0) if own_a else None)
 
         try:
             for tgt in targets:
@@ -551,38 +767,48 @@ def run_scaled_ffi_sweep(
                     if int(np.sum(good)) < 30:
                         continue
                     n_lcs_scanned += 1
-                    det = detrend.detrend_lightcurve(raw_t[good], raw_f[good], cfg=det_cfg)
+                    f_good = raw_f[good]
+                    fe_good = raw_fe[good]
+                    q_good = raw_q[good]
+                    sap_bkg_g = np.asarray(lc.sap_bkg, dtype=float)[good] if len(lc.sap_bkg) == len(raw_t) else None
+                    pos1_g = np.asarray(lc.pos_corr1, dtype=float)[good] if len(lc.pos_corr1) == len(raw_t) else None
+                    pos2_g = np.asarray(lc.pos_corr2, dtype=float)[good] if len(lc.pos_corr2) == len(raw_t) else None
+
+                    det = detrend.detrend_lightcurve(raw_t[good], f_good, cfg=det_cfg)
                     hits = matched_filter.scan_single_transits(
                         det.time_btjd,
                         det.detrended_flux,
                         cfg=mf_cfg,
                         tic_id=tgt.tic_id,
                         sector=lc.sector,
-                        min_snr=mf_cfg.min_snr_blind,
+                        min_snr=eff_min_snr,
                     )
+                    cam_id, ccd_id = _resolve_sector_camera_ccd(tgt, lc.sector, vis_cache, pred_fn)
                     for hit in hits[:2]:
                         ccd_events.append(
                             instrumental.CcdEvent(
                                 tic_id=tgt.tic_id,
                                 sector=lc.sector,
-                                camera=1,
-                                ccd=1,
+                                camera=cam_id,
+                                ccd=ccd_id,
                                 t0_btjd=hit.t0_btjd,
                                 duration_hours=hit.duration_hours,
                             )
                         )
-                        raw_detections.append((tgt, lc, det, hit, raw_fe[good], raw_q[good]))
+                        raw_detections.append(
+                            (tgt, lc, det, hit, f_good, fe_good, q_good, sap_bkg_g, pos1_g, pos2_g, cam_id, ccd_id)
+                        )
 
             cand_out: list[PilotBSweepCandidate] = []
             triage_entries: list[tuple[DossierData, str]] = []
             n_ccd_filtered = 0
 
-            for tgt, lc, det, hit, raw_fe_g, raw_q_g in raw_detections:
+            for tgt, lc, det, hit, f_good, fe_good, q_good, sap_bkg_g, pos1_g, pos2_g, cam_id, ccd_id in raw_detections:
                 ccd_chk = instrumental.check_ccd_coincidence(
                     t0_btjd=hit.t0_btjd,
                     sector=lc.sector,
-                    camera=1,
-                    ccd=1,
+                    camera=cam_id,
+                    ccd=ccd_id,
                     batch_events=ccd_events,
                     target_tic_id=tgt.tic_id,
                 )
@@ -591,8 +817,32 @@ def run_scaled_ffi_sweep(
                     n_ccd_filtered += 1
 
                 cand_id = f"modeb_tic{tgt.tic_id}_s{lc.sector}_t{hit.t0_btjd:.2f}"
-                med_f = float(np.nanmedian(det.raw_flux))
-                fe_norm = (raw_fe_g / med_f) if med_f > 0 else raw_fe_g
+                telemetry = gather_candidate_telemetry(
+                    tic_id=tgt.tic_id,
+                    ra_deg=tgt.ra_deg,
+                    dec_deg=tgt.dec_deg,
+                    t0_btjd=hit.t0_btjd,
+                    duration_hours=hit.duration_hours,
+                    depth_ppm=hit.depth_ppm,
+                    sector=lc.sector,
+                    gaia_source_id=tgt.gaia_source_id,
+                    tmag=tgt.tmag,
+                    host_radius_rsun=tgt.radius_rsun,
+                    host_mass_msun=tgt.mass_msun,
+                    host_logg=tgt.logg,
+                    host_teff_k=tgt.teff_k,
+                    rho_star_cgs=tgt.rho_star_cgs,
+                    parallax_mas=tgt.parallax_mas or 10.0,
+                    gaia_client=g_cli,
+                    tess_client=t_cli,
+                    cfg=cfg,
+                    offline=offline,
+                    fetch_tpf=(not is_ccd_coincident),
+                )
+                warnings.extend(telemetry.warnings)
+
+                med_f = float(np.nanmedian(f_good))
+                fe_norm = (fe_good / med_f) if med_f > 0 else fe_good
                 vet_results, post = run_vetting_gauntlet_for_candidate(
                     tic_id=tgt.tic_id,
                     t0_btjd=hit.t0_btjd,
@@ -601,19 +851,41 @@ def run_scaled_ffi_sweep(
                     sector=lc.sector,
                     ra_deg=tgt.ra_deg,
                     dec_deg=tgt.dec_deg,
-                    tmag=tgt.tmag,
-                    host_radius_rsun=tgt.radius_rsun,
-                    host_mass_msun=tgt.mass_msun,
-                    host_logg=tgt.logg,
+                    tmag=telemetry.tmag,
+                    host_radius_rsun=telemetry.host_radius_rsun,
+                    host_radius_err_rsun=telemetry.host_radius_err_rsun,
+                    host_mass_msun=telemetry.host_mass_msun,
+                    host_logg=telemetry.host_logg,
+                    host_teff_k=telemetry.host_teff_k,
+                    rho_star_cgs=telemetry.rho_star_cgs,
+                    parallax_mas=telemetry.parallax_mas,
+                    ruwe=telemetry.ruwe,
+                    grvs_mag=telemetry.grvs_mag,
+                    rv_scatter_kms=telemetry.rv_scatter_kms,
+                    gaia_source_id=telemetry.gaia_source_id,
                     time_btjd=det.time_btjd,
                     flux=det.detrended_flux,
                     flux_err=fe_norm,
-                    quality=raw_q_g,
+                    quality=q_good,
+                    sap_bkg=sap_bkg_g,
+                    pos_corr1=pos1_g,
+                    pos_corr2=pos2_g,
+                    tpf_cube=telemetry.tpf_cube,
+                    tpf_time_btjd=telemetry.tpf_time_btjd,
+                    tpf_quality=telemetry.tpf_quality,
+                    target_col=telemetry.target_col,
+                    target_row=telemetry.target_row,
                     ccd_events=ccd_events,
-                    camera=1,
-                    ccd=1,
+                    camera=cam_id,
+                    ccd=ccd_id,
+                    gaia_neighbors=telemetry.gaia_neighbors,
+                    queried_cone_arcsec=telemetry.queried_cone_arcsec,
+                    epoch_rv=telemetry.epoch_rv,
+                    epoch_astro=telemetry.epoch_astro,
+                    epoch_phot=telemetry.epoch_phot,
                     archive_client=a_cli,
                     vizier_rows_by_catalog={} if offline else None,
+                    has_high_res_imaging=telemetry.has_high_res_imaging,
                     cfg=cfg,
                 )
                 agg = persist_vetting_results_for_candidate(
@@ -627,12 +899,21 @@ def run_scaled_ffi_sweep(
                     results=vet_results,
                     ra_deg=tgt.ra_deg,
                     dec_deg=tgt.dec_deg,
-                    tmag=tgt.tmag,
-                    host_radius_rsun=tgt.radius_rsun,
-                    host_mass_msun=tgt.mass_msun,
+                    tmag=telemetry.tmag,
+                    host_radius_rsun=telemetry.host_radius_rsun,
+                    host_mass_msun=telemetry.host_mass_msun,
+                    rho_star_cgs=telemetry.rho_star_cgs,
+                    gaia_source_id=telemetry.gaia_source_id,
                     run_id="pilot_b",
                     discovery_mode="mode_b_blind",
                     config_hash=cfg.config_hash(),
+                    snr=hit.snr_red,
+                )
+                chrom, host_sum, chrom_sum, arch_sum = build_chromaticity_and_packet_summaries(
+                    depth_ppm=hit.depth_ppm,
+                    host_teff_k=telemetry.host_teff_k,
+                    checks=vet_results,
+                    telemetry=telemetry,
                 )
                 pkt = build_skeptic_packet(
                     candidate_id=cand_id,
@@ -642,7 +923,9 @@ def run_scaled_ffi_sweep(
                     duration_hours=hit.duration_hours,
                     depth_ppm=hit.depth_ppm,
                     snr_red=hit.snr_red,
+                    host_summary=host_sum,
                     check_results=vet_results,
+                    chromaticity_summary=chrom_sum,
                 )
                 verdict = run_skeptic_review(
                     pkt,
@@ -654,32 +937,52 @@ def run_scaled_ffi_sweep(
                 dossier_obj = DossierData(
                     candidate_id=cand_id,
                     tic_id=tgt.tic_id,
+                    gaia_dr4_source_id=telemetry.gaia_source_id,
                     sector=lc.sector,
                     discovery_mode="mode_b_blind",
                     ra_deg=tgt.ra_deg,
                     dec_deg=tgt.dec_deg,
-                    tmag=tgt.tmag,
+                    tmag=telemetry.tmag,
                     t0_btjd=hit.t0_btjd,
                     duration_hours=hit.duration_hours,
                     depth_ppm=hit.depth_ppm,
                     snr_red=hit.snr_red,
-                    host_teff_k=tgt.teff_k,
-                    host_logg=tgt.logg,
-                    host_radius_rsun=tgt.radius_rsun,
-                    host_mass_msun=tgt.mass_msun,
+                    host_teff_k=telemetry.host_teff_k,
+                    host_logg=telemetry.host_logg,
+                    host_radius_rsun=telemetry.host_radius_rsun,
+                    host_mass_msun=telemetry.host_mass_msun,
+                    parallax_mas=telemetry.parallax_mas,
                     checks=vet_results,
                     aggregate_status=aggregate_status(vet_results),
                     period_p16_days=post.p16_days,
                     period_p50_days=post.p50_days,
                     period_p84_days=post.p84_days,
+                    chromaticity=chrom,
+                    archival_summary=arch_sum,
                 )
-                bun = render_candidate_dossier_bundle(dossier_obj, dossier_dir)
+                bun = render_candidate_dossier_bundle(
+                    dossier_obj,
+                    dossier_dir,
+                    time_btjd=det.time_btjd,
+                    raw_flux=f_good,
+                    detrended_flux=det.detrended_flux,
+                    flux_err=fe_norm,
+                    quality=q_good,
+                    diff_image=telemetry.diff_image,
+                    target_col=telemetry.target_col,
+                    target_row=telemetry.target_row,
+                    gaia_neighbors=telemetry.gaia_neighbors,
+                    neighbor_pixel_offsets=telemetry.neighbor_pixel_offsets,
+                    period_posterior=post,
+                )
                 triage_entries.append((dossier_obj, Path(bun["html_path"]).name))
                 cand_out.append(
                     PilotBSweepCandidate(
                         candidate_id=cand_id,
                         tic_id=tgt.tic_id,
                         sector=lc.sector,
+                        camera=cam_id,
+                        ccd=ccd_id,
                         t0_btjd=hit.t0_btjd,
                         duration_hours=hit.duration_hours,
                         depth_ppm=hit.depth_ppm,
@@ -694,11 +997,14 @@ def run_scaled_ffi_sweep(
             if triage_entries:
                 build_triage_index_html(triage_entries, dossier_dir / "index.html")
         finally:
+            if own_g and g_cli is not None:
+                g_cli.close()
             if own_a and a_cli is not None:
                 a_cli.close()
 
     report = PilotBSweepReport(
         created_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        min_snr_used=eff_min_snr,
         n_targets=len(targets),
         n_lightcurves_scanned=n_lcs_scanned,
         n_raw_dip_events=len(raw_detections),
@@ -715,6 +1021,7 @@ def run_scaled_ffi_sweep(
         "# Pilot B Scaled FFI Sweep Summary",
         "",
         f"- **Selection Bias:** {report.selection_bias_note}",
+        f"- **Threshold Used (`min_snr_blind`):** `{report.min_snr_used:.2f}`",
         f"- **Targets Scanned:** {report.n_targets} | **Light Curves:** {report.n_lightcurves_scanned}",
         f"- **Raw Dip Events:** {report.n_raw_dip_events} | **CCD-Coincident Filtered:** {report.n_ccd_coincident_filtered} | **Non-Rejected Survivors:** {report.n_survivors}",
         "",

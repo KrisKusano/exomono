@@ -1,0 +1,25 @@
+=== ExoFOP-TESS Candidate Submission Summary ===
+Candidate ID:      modea_tic24296335_s3_t1393.29
+TIC ID:            TIC 24296335
+Gaia DR4 ID:       2476024839141383040
+Coordinates (ICRS): RA=16.215350 deg, Dec=-7.294859 deg
+Discovery Mode:    mode_a_gaia (Sector 3)
+Proposed Disp.:    FP / Rejected by deterministic vetting [ExoMono Status: FAIL]
+
+--- Transit Ephemeris & Morphology ---
+T0 (BTJD):         1393.29143
+Duration (T14, h): 20.600
+Observed Depth:    1487.8 ppm
+Implied Radius:    0.27 R_Jup (dilution factor=1.006)
+Period Posterior:  P50=1213.7 d [484.0, 2230.8] d
+
+--- Pixel, Blend, Gaia DR4 & FPP Vetting ---
+DIA Centroid Offset: 0.38 sigma
+Gaia Blend Budget:   1 capable neighbor(s), dilution=1.006
+Gaia Astrometry:     RUWE=N/A
+Gaia Epoch-RV Mmax:  308.3 M_Jup (50th pct)
+Statistical Tier:    FPP_INDICATIVE (FPP_50=0.1175, NFPP_50=0.0034; RV required for CONFIRMED)
+
+--- Follow-up Notes ---
+Chromaticity Check:  Sloan g'=1592 ppm (planet) vs 1191 ppm (EB); z'=1466 ppm (planet) vs 1555 ppm (EB)
+Predicted Windows:   [(1877.3393592610532, 3624.084059259023)]

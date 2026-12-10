@@ -4,22 +4,22 @@ TIC ID:            TIC 236062374
 Gaia DR4 ID:       1858638408644566400
 Coordinates (ICRS): RA=312.970909 deg, Dec=30.039590 deg
 Discovery Mode:    mode_c_accel (Sector 15)
-Proposed Disp.:    PC / CTOI Candidate (pending RV mass confirmation) [ExoMono Status: WARN]
+Proposed Disp.:    FP / Rejected by deterministic vetting [ExoMono Status: FAIL]
 
 --- Transit Ephemeris & Morphology ---
 T0 (BTJD):         1731.69018
 Duration (T14, h): 25.700
 Observed Depth:    1708.3 ppm
-Implied Radius:    0.48 R_Jup (dilution factor=1.000)
-Period Posterior:  P50=1471.7 d [1134.6, 2582.6] d
+Implied Radius:    0.54 R_Jup (dilution factor=1.043)
+Period Posterior:  P50=1627.5 d [929.4, 2612.5] d
 
 --- Pixel, Blend, Gaia DR4 & FPP Vetting ---
-DIA Centroid Offset: N/A sigma
-Gaia Blend Budget:   0 capable neighbor(s), dilution=1.000
-Gaia Astrometry:     RUWE=N/A
-Gaia Epoch-RV Mmax:  N/A M_Jup (50th pct)
-Statistical Tier:    FPP_INDICATIVE (FPP_50=0.0640, NFPP_50=0.0000; RV required for CONFIRMED)
+DIA Centroid Offset: 0.73 sigma
+Gaia Blend Budget:   7 capable neighbor(s), dilution=1.043
+Gaia Astrometry:     RUWE=12.470
+Gaia Epoch-RV Mmax:  718.4 M_Jup (50th pct)
+Statistical Tier:    FPP_INDICATIVE (FPP_50=0.0860, NFPP_50=0.0247; RV required for CONFIRMED)
 
 --- Follow-up Notes ---
-Chromaticity Check:  Sloan g'=1836 ppm (planet) vs 617 ppm (EB); z'=1682 ppm (planet) vs 2044 ppm (EB)
+Chromaticity Check:  Sloan g'=1565 ppm (planet) vs 599 ppm (EB); z'=1738 ppm (planet) vs 2053 ppm (EB)
 Predicted Windows:   []

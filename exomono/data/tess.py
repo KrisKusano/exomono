@@ -249,7 +249,7 @@ class TessClient:
 
         if self._cache is not None:
             buf = io.BytesIO()
-            tpf.to_fits().writeto(buf, overwrite=True)
+            tpf.to_fits(output_fn=buf, overwrite=True)
             return self._cache.put_bytes(
                 cache_key,
                 f"tpf/tic_{tic_id}_s{sector:03d}.fits",
