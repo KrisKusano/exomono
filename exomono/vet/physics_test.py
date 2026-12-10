@@ -284,6 +284,70 @@ class PhysicsVetTest(absltest.TestCase):
             "WARN",
         )
 
+    def test_morphology_symmetry_residuals_symmetric_vs_asymmetric(self):
+        # 30-min cadence grid around t ~ 1830.5 d (1.2 R_J planet -> k ~ 0.12327, b=0.2, T14=16h).
+        t = np.arange(1828.0, 1833.0, 1.0 / 48.0)
+        k_sym = 0.12327
+        b_sym = 0.2
+        t14_hr = 16.0
+        d_days = t14_hr / 24.0
+
+        def _synth_ma(t_arr: np.ndarray, t0: float) -> np.ndarray:
+            tau_half = 0.5 * d_days
+            half_chord = math.sqrt(max((1.0 + k_sym) ** 2 - b_sym**2, 1e-6))
+            z = np.sqrt(b_sym**2 + (((t_arr - t0) / tau_half) * half_chord) ** 2)
+            return physics.mandel_agol_quad_flux(z, k_sym, u1=0.35, u2=0.22)
+
+        # 1) Exact grid-aligned noiseless symmetric transit (t0 = 1830.5) must PASS cleanly.
+        f_aligned = _synth_ma(t, 1830.5)
+        res_aligned = physics.fit_transit_morphology(
+            time_btjd=t,
+            flux=f_aligned,
+            t0_init=1830.5,
+            duration_init_hr=t14_hr,
+            depth_init_ppm=16000.0,
+            flux_err=np.full_like(t, 1e-4),
+            host_radius_rsun=1.0,
+            is_monotransit=True,
+        )
+        self.assertEqual(res_aligned.status, "PASS")
+        self.assertLess(res_aligned.metrics["asymmetry_sigma"], 4.0)
+
+        # 2) Slightly off-grid symmetric transit (t0 = 1830.505) with N(0, 2e-4) noise must PASS.
+        rng = np.random.default_rng(7)
+        f_offgrid = _synth_ma(t, 1830.505) + rng.normal(0.0, 2e-4, size=t.size)
+        res_offgrid = physics.fit_transit_morphology(
+            time_btjd=t,
+            flux=f_offgrid,
+            t0_init=1830.505,
+            duration_init_hr=t14_hr,
+            depth_init_ppm=16000.0,
+            flux_err=np.full_like(t, 2e-4),
+            host_radius_rsun=1.0,
+            is_monotransit=True,
+        )
+        self.assertEqual(res_offgrid.status, "PASS")
+        self.assertLess(res_offgrid.metrics["asymmetry_sigma"], 4.0)
+
+        # 3) Genuinely asymmetric dip (sharp ingress + exponential recovery) must trigger WARN.
+        t0_asym = 1830.5
+        f_asym = np.ones_like(t)
+        rec = t >= t0_asym
+        f_asym[rec] -= 0.012 * np.exp(-(t[rec] - t0_asym) / 0.25)
+        f_asym += rng.normal(0.0, 2e-4, size=t.size)
+        res_asym = physics.fit_transit_morphology(
+            time_btjd=t,
+            flux=f_asym,
+            t0_init=t0_asym,
+            duration_init_hr=12.0,
+            depth_init_ppm=12000.0,
+            flux_err=np.full_like(t, 2e-4),
+            host_radius_rsun=1.0,
+            is_monotransit=True,
+        )
+        self.assertEqual(res_asym.status, "WARN")
+        self.assertGreater(res_asym.metrics["asymmetry_sigma"], 4.0)
+
 
 if __name__ == "__main__":
     absltest.main()
