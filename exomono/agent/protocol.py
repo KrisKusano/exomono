@@ -183,7 +183,7 @@ _FIELD_PATH_RE = re.compile(
     r"\b(?:metrics|thresholds|host_summary|chromaticity_summary)(?:\.[A-Za-z_][A-Za-z0-9_]*)+\b"
 )
 _KNOWN_ID_RE = re.compile(
-    r"\b(?:SYNTH|BLIND|TOI|TIC|EXOFOP)(?:-[A-Za-z0-9]+)+\b"
+    r"(?<![A-Za-z0-9])(?:SYNTH|BLIND|TOI|TIC|EXOFOP)(?:[-_][A-Za-z0-9]+)+\b(?!\.\d)"
 )
 _ENUM_PREFIX_RE = re.compile(r"(?:^|\n)\s*(?:\(\d{1,2}\)|\d{1,2}[.)])(?=\s)")
 _IDENT_WORD_RE = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")

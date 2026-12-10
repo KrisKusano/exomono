@@ -91,7 +91,8 @@ class ProtocolTest(absltest.TestCase):
 
     def test_extract_numeric_tokens_ignores_identifiers_dates_and_bullets(self):
         prose = (
-            "1) Review DR4 SB2 T0=1978.12 on 2026-12-09 for SYNTH-8665 and metrics.fpp_indicative.fpp_p50:\n"
+            "1) Review DR4 SB2 T0=1978.12 on 2026-12-09 for SYNTH-8665, pos_01_SYNTH-8665, "
+            "neg_02_off_target_beb_SYNTH-5986, EXOFOP_FP_01, and metrics.fpp_indicative.fpp_p50:\n"
             "(2) offset=\"-0.25\" sigma, depth=4200ppm, FPP=1.5e-3 (band 16-84%)."
         )
         nums = extract_numeric_tokens(prose)
@@ -104,6 +105,7 @@ class ProtocolTest(absltest.TestCase):
         self.assertNotIn(4.0, nums)
         self.assertNotIn(2026.0, nums)
         self.assertNotIn(8665.0, nums)
+        self.assertNotIn(5986.0, nums)
         self.assertNotIn(50.0, nums)
         self.assertNotIn(-84.0, nums)
 
