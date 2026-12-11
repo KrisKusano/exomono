@@ -140,6 +140,65 @@ class ProtocolTest(absltest.TestCase):
             self.assertFalse(gated.citation_validation_passed, f"Missed: {bad_prose}")
             self.assertIn("Ungrounded quantitative number", "\n".join(gated.validation_errors))
 
+    def test_campaign_candidate_id_stripped_verbatim_and_bool_strings_accepted(self):
+        checks = [
+            CheckResult(
+                name="fpp_indicative",
+                status="WARN",
+                score=0.75,
+                metrics={"fpp_p50": 0.025, "requires_rv_for_confirmation": True},
+                explanation="Requires RV confirmation.",
+            ),
+        ]
+        pkt = build_skeptic_packet(
+            candidate_id="modec_tic236062374_s15_t1731.69",
+            tic_id_for_blinding=236062374,
+            t0_btjd=1731.69,
+            duration_hours=18.0,
+            depth_ppm=3200.0,
+            snr_red=15.0,
+            check_results=checks,
+        )
+        ok_hold, hold_val = resolve_packet_field(pkt, "thresholds.fpp_hold_threshold")
+        self.assertTrue(ok_hold)
+        self.assertAlmostEqual(float(hold_val), 0.06)
+
+        verdict = AgentVerdict(
+            candidate_id="modec_tic236062374_s15_t1731.69",
+            disposition="CANDIDATE_FOR_HUMAN_REVIEW",
+            summary=(
+                "Candidate modec_tic236062374_s15_t1731.69 has fpp_p50=0.025 "
+                "below thresholds.fpp_hold_threshold=0.06."
+            ),
+            key_risks=["fpp_indicative WARN reviewed; RV follow-up required."],
+            citations=[
+                NumericCitation(field_id="metrics.fpp_indicative.fpp_p50", cited_value=0.025),
+                NumericCitation(field_id="thresholds.fpp_hold_threshold", cited_value=0.06),
+                NumericCitation(
+                    field_id="metrics.fpp_indicative.requires_rv_for_confirmation",
+                    cited_value="true",
+                ),
+            ],
+        )
+        gated = validate_and_gate_verdict(pkt, verdict)
+        self.assertTrue(gated.citation_validation_passed, msg=str(gated.validation_errors))
+
+        # Wrong boolean string must still fail.
+        bad_bool = verdict.model_copy(
+            update={
+                "citations": [
+                    NumericCitation(field_id="metrics.fpp_indicative.fpp_p50", cited_value=0.025),
+                    NumericCitation(field_id="thresholds.fpp_hold_threshold", cited_value=0.06),
+                    NumericCitation(
+                        field_id="metrics.fpp_indicative.requires_rv_for_confirmation",
+                        cited_value="false",
+                    ),
+                ]
+            }
+        )
+        gated_bad = validate_and_gate_verdict(pkt, bad_bool)
+        self.assertFalse(gated_bad.citation_validation_passed)
+
 
 if __name__ == "__main__":
     absltest.main()

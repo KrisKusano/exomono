@@ -30,5 +30,5 @@ Evaluate and attempt to falsify across each independent physical axis:
 ## 3. Disposition Output
 Return structured JSON conforming to `AgentVerdict`:
 - `"REJECT"`: Any deterministic `FAIL`, or decisive falsification (high blended/EB probability, unmitigated centroid+blend conspiracy, inflated stellar companion).
-- `"HOLD_NEED_DATA"`: Non-`FAIL` candidate with unresolved moderate risk (e.g. elevated FPP `>= 0.03`, grazing V-shape with missing RV, severe SB2 ambiguity, low window coverage) requiring targeted follow-up before human review priority.
+- `"HOLD_NEED_DATA"`: Non-`FAIL` candidate with unresolved moderate risk (e.g. elevated FPP `>= thresholds.fpp_hold_threshold` (`0.06`), grazing V-shape with missing RV, severe SB2 ambiguity, low window coverage) requiring targeted follow-up before human review priority.
 - `"CANDIDATE_FOR_HUMAN_REVIEW"`: Zero `FAIL`s, clear centroid & instrumental vetting, planetary radius `< thresholds.max_planet_radius_rjup`, low `fpp_p50`, and no disqualifying RV/astrometric companion excess (noting `FPP_INDICATIVE` & RV follow-up need).

@@ -37,6 +37,15 @@ class BenchmarkTest(absltest.TestCase):
         self.assertEqual(report.n_cases, len(suite))
         self.assertEqual(report.n_runs_per_case, 3)
         self.assertGreaterEqual(report.sensitivity, 0.90)
+        self.assertGreaterEqual(report.positive_survival_rate, report.sensitivity)
+        self.assertEqual(
+            report.positive_false_rejections,
+            sum(
+                1
+                for r in report.case_records
+                if r.label == "positive" and r.majority_disposition == "REJECT"
+            ),
+        )
         self.assertGreaterEqual(report.specificity, 0.90)
         self.assertGreaterEqual(report.inter_run_exact_agreement, 0.90)
         self.assertAlmostEqual(report.citation_validation_pass_rate, 1.0, places=6)

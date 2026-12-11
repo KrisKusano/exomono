@@ -164,8 +164,12 @@ class DeterministicSkepticBackend:
                 or (nfpp_num >= 0.02)
                 or (cent_num + 0.25 * jitter >= 2.3 and blends_num >= 1)
             )
+            fpp_hold_val = packet.thresholds.get("fpp_hold_threshold", 0.06)
+            fpp_hold_thresh = (
+                float(fpp_hold_val) if isinstance(fpp_hold_val, (int, float)) else 0.06
+            )
             needs_followup_hold = (
-                (0.06 <= fpp_num + 0.01 * jitter < 0.15)
+                (fpp_hold_thresh <= fpp_num + 0.01 * jitter < 0.15)
                 or (rp_num > float(warn_rp or 1.5) and cent_num >= 1.8)
             )
 
