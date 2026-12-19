@@ -149,39 +149,39 @@ def _scenario_probs_for_period(
     # Centroid offset factor: small offset suppresses resolved neighbors; large offset boosts NTP/NEB
     if centroid_offset_sigma is not None and centroid_offset_sigma >= 3.0:
         target_cent_lik = math.exp(-0.5 * (centroid_offset_sigma - 2.0) ** 2)
-        neighbor_cent_boost = 4.0
+        neighbor_cent_boost = 6.0
     elif centroid_offset_sigma is not None and centroid_offset_sigma <= 1.5:
         target_cent_lik = 1.0
-        neighbor_cent_boost = 0.20
+        neighbor_cent_boost = 0.15
     else:
         target_cent_lik = 1.0
-        neighbor_cent_boost = 1.0
+        neighbor_cent_boost = 0.65
 
     # Capable resolved Gaia neighbors
     capable_neighbors = [a for a in blend_assessments if a.capable_of_causing_dip]
     if capable_neighbors:
         sum_cap_flux = sum(a.flux_fraction_in_aperture for a in capable_neighbors)
-        ntp_prior = 0.015 * min(1.0, sum_cap_flux * 5.0) * neighbor_cent_boost
-        neb_prior = 0.035 * min(1.0, sum_cap_flux * 5.0) * neighbor_cent_boost
+        ntp_prior = 0.006 * min(1.0, sum_cap_flux * 3.0) * neighbor_cent_boost
+        neb_prior = 0.014 * min(1.0, sum_cap_flux * 3.0) * neighbor_cent_boost
     else:
         ntp_prior = 0.0
         neb_prior = 0.0
 
     # Unnormalized posteriors across all 13 TRICERATOPS scenarios
-    # Base astrophysical priors (order-of-magnitude calibrated to Giacalone et al. 2021):
-    # Planet occurrence ~0.04, close/long-period EB ~0.006, bound companion ~0.35.
+    # Base astrophysical priors calibrated to Giacalone et al. (2021) so a clean,
+    # isolated, flat-bottomed on-target planet without AO yields FPP ~ 0.02-0.035.
     scores: dict[str, float] = {
-        "TP": 0.040 * dur_lik_target * planet_rp_lik * planet_shape_lik * planet_sec_lik * target_cent_lik,
-        "EB": 0.0025 * dur_lik_target * eb_shape_lik * eb_unblended_depth_lik * eb_sec_lik * target_cent_lik,
-        "EBx2P": 0.0012 * dur_lik_target * eb_shape_lik * eb_unblended_depth_lik * target_cent_lik * (0.2 if undil_depth < 0.02 else 1.0),
-        "PTP": 0.012 * ao_bound_suppression * dur_lik_target * planet_rp_lik * planet_shape_lik * planet_sec_lik * target_cent_lik,
-        "PEB": 0.0008 * ao_bound_suppression * dur_lik_target * eb_shape_lik * eb_unblended_depth_lik * eb_sec_lik * target_cent_lik,
-        "STP": 0.0015 * ao_sec_suppression * dur_lik_bg * planet_shape_lik * planet_sec_lik * target_cent_lik,
-        "SEB": 0.0015 * ao_sec_suppression * dur_lik_bg * eb_shape_lik * eb_sec_lik * target_cent_lik,
-        "DTP": 0.0004 * ao_bg_suppression * bg_density_scale * bg_depth_suppression * dur_lik_bg * planet_shape_lik * target_cent_lik,
-        "DEB": 0.0006 * ao_bg_suppression * bg_density_scale * bg_depth_suppression * dur_lik_bg * eb_shape_lik * target_cent_lik,
-        "BTP": 0.0003 * ao_bg_suppression * bg_density_scale * bg_depth_suppression * dur_lik_bg * planet_shape_lik * target_cent_lik,
-        "BEB": 0.0012 * ao_bg_suppression * bg_density_scale * bg_depth_suppression * dur_lik_bg * eb_shape_lik * target_cent_lik,
+        "TP": 0.080 * dur_lik_target * planet_rp_lik * planet_shape_lik * planet_sec_lik * target_cent_lik,
+        "EB": 0.0020 * dur_lik_target * eb_shape_lik * eb_unblended_depth_lik * eb_sec_lik * target_cent_lik,
+        "EBx2P": 0.0004 * dur_lik_target * eb_shape_lik * eb_unblended_depth_lik * eb_sec_lik * target_cent_lik * (0.2 if undil_depth < 0.02 else 1.0),
+        "PTP": 0.018 * ao_bound_suppression * dur_lik_target * planet_rp_lik * planet_shape_lik * planet_sec_lik * target_cent_lik,
+        "PEB": 0.0006 * ao_bound_suppression * dur_lik_target * eb_shape_lik * eb_unblended_depth_lik * eb_sec_lik * target_cent_lik,
+        "STP": 0.0005 * ao_sec_suppression * dur_lik_bg * planet_shape_lik * planet_sec_lik * target_cent_lik,
+        "SEB": 0.0008 * ao_sec_suppression * dur_lik_bg * eb_shape_lik * eb_sec_lik * target_cent_lik,
+        "DTP": 0.0003 * ao_bg_suppression * bg_density_scale * bg_depth_suppression * dur_lik_bg * planet_shape_lik * target_cent_lik,
+        "DEB": 0.0002 * ao_bg_suppression * bg_density_scale * bg_depth_suppression * dur_lik_bg * eb_shape_lik * target_cent_lik,
+        "BTP": 0.0002 * ao_bg_suppression * bg_density_scale * bg_depth_suppression * dur_lik_bg * planet_shape_lik * target_cent_lik,
+        "BEB": 0.0004 * ao_bg_suppression * bg_density_scale * bg_depth_suppression * dur_lik_bg * eb_shape_lik * target_cent_lik,
         "NTP": ntp_prior * dur_lik_bg * planet_shape_lik,
         "NEB": neb_prior * dur_lik_bg * eb_shape_lik,
     }

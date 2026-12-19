@@ -186,6 +186,8 @@ class ArchiveClient:
         self._owns_client = http_client is None
         self._http = http_client or httpx.Client(timeout=timeout_sec)
         self._scix_token = scix_api_token
+        self._failed_simbad_urls: set[str] = set()
+        self._vizier_tap_unreachable: bool = False
 
     def close(self) -> None:
         if self._owns_client:
@@ -234,6 +236,8 @@ class ArchiveClient:
         )
         last_exc: Exception | None = None
         for url in SIMBAD_TAP_URLS:
+            if url in self._failed_simbad_urls:
+                continue
             try:
                 resp = self._http.post(
                     url,
@@ -250,8 +254,10 @@ class ArchiveClient:
                 return [dict(zip(cols, row)) for row in payload.get("data", [])]
             except Exception as exc:  # pylint: disable=broad-except
                 last_exc = exc
+                self._failed_simbad_urls.add(url)
                 logging.warning("SIMBAD TAP query failed on %s: %s", url, exc)
-        assert last_exc is not None
+        if last_exc is None:
+            raise RuntimeError("All SIMBAD TAP endpoints previously failed in this session.")
         raise last_exc
 
     def query_skybot_asteroids(
@@ -318,6 +324,8 @@ class ArchiveClient:
                 f"WHERE 1=CONTAINS(POINT('ICRS', {ra_col}, {dec_col}), "
                 f"CIRCLE('ICRS', {ra_deg:.7f}, {dec_deg:.7f}, {radius_deg:.6f}))"
             )
+            if self._vizier_tap_unreachable:
+                break
             try:
                 resp = self._http.post(
                     VIZIER_TAP_URL,
@@ -327,6 +335,7 @@ class ArchiveClient:
                         "FORMAT": "json",
                         "QUERY": adql,
                     },
+                    timeout=6.0,
                 )
                 resp.raise_for_status()
                 payload = resp.json()
@@ -339,7 +348,8 @@ class ArchiveClient:
                 break
             except Exception as exc:  # pylint: disable=broad-except
                 last_exc = exc
-                logging.warning("VizieR TAP failed on %s (%s): %s", catalog_id, ra_col, exc)
+                self._vizier_tap_unreachable = True
+                logging.warning("VizieR TAP failed on %s (%s): %s (switching to ASU fallback)", catalog_id, ra_col, exc)
                 break
 
         # Fallback: VizieR Harvard ASU TSV cone search (handles CDS TAP outages).

@@ -368,11 +368,11 @@ def compute_difference_image_centroid(
     offset_pix = float(np.hypot(dx, dy))
     offset_arcsec = float(offset_pix * pixel_scale_arcsec)
 
-    if diff_snr < 3.0:
+    if diff_snr < 6.0:
         status: CheckStatus = "WARN"
         score = 0.5
         explanation = (
-            f"Low difference-image SNR ({diff_snr:.1f} < 3.0); "
+            f"Low difference-image SNR ({diff_snr:.1f} < 6.0); "
             f"centroid offset {offset_arcsec:.1f}\" ({offset_sigma:.1f} sigma) is unreliable."
         )
     elif offset_sigma >= cfg.max_centroid_offset_sigma:
@@ -382,6 +382,14 @@ def compute_difference_image_centroid(
             explanation = (
                 f"Off-target centroid ({offset_arcsec:.1f}\", {offset_sigma:.1f} sigma) "
                 "downgraded to WARN due to saturated-star bleed-column guard."
+            )
+        elif offset_pix < 1.0 and diff_snr < 10.0:
+            status = "WARN"
+            score = 0.45
+            explanation = (
+                f"Sub-pixel centroid offset ({offset_arcsec:.1f}\", {offset_pix:.2f} px, "
+                f"{offset_sigma:.1f} sigma) at moderate diff_SNR={diff_snr:.1f} < 10.0 "
+                "downgraded to WARN (PRF mismatch risk)."
             )
         else:
             status = "FAIL"

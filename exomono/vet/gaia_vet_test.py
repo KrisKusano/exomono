@@ -225,6 +225,30 @@ class GaiaVetTest(absltest.TestCase):
         )
         self.assertEqual(res_fail.status, "FAIL")
 
+    def test_scalar_rvs_scatter_subtracts_photon_noise_floor(self):
+        post = _mock_period_posterior(80.0)
+        # Faint G_RVS=12.5 star with typical photon-noise scatter (3.6 km/s) should PASS.
+        res_noise = gaia_vet.check_gaia_epoch_rv(
+            epoch_rv=None,
+            period_posterior=post,
+            host_mass_msun=1.0,
+            rv_scatter_kms=3.6,
+            grvs_mag=12.5,
+        )
+        self.assertEqual(res_noise.status, "PASS")
+        self.assertEqual(res_noise.metrics["min_implied_mass_mjup"], 0.0)
+
+        # Genuine SB1 binary (25 km/s scatter at G_RVS=12.5) must still FAIL.
+        res_sb1 = gaia_vet.check_gaia_epoch_rv(
+            epoch_rv=None,
+            period_posterior=post,
+            host_mass_msun=1.0,
+            rv_scatter_kms=25.0,
+            grvs_mag=12.5,
+        )
+        self.assertEqual(res_sb1.status, "FAIL")
+        self.assertGreater(res_sb1.metrics["min_implied_mass_mjup"], 80.0)
+
     def test_gaia_epoch_photometry_conjunction_check(self):
         t = np.linspace(1000.0, 2800.0, 60)
         t0 = 1830.0

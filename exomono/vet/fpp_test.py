@@ -124,6 +124,37 @@ class FppTest(absltest.TestCase):
         self.assertEqual(res_eb_fail.status, "FAIL")
         self.assertGreaterEqual(res_eb_fail.metrics["fpp_p50"], 0.50)
 
+        # 5. Clean isolated on-target planet without AO should have FPP < 0.06 (no structural hold floor).
+        res_clean = fpp.compute_period_marginalized_fpp(
+            observed_depth_ppm=4500.0,
+            duration_hours=12.0,
+            impact_parameter_b=0.3,
+            rho_star_cgs=RHO_SUN_CGS,
+            host_radius_rsun=1.0,
+            period_posterior=post,
+            secondary_snr=1.0,
+            centroid_offset_sigma=0.6,
+            rp_rjup=0.75,
+        )
+        self.assertEqual(res_clean.status, "WARN")
+        self.assertLess(res_clean.metrics["fpp_p50"], 0.06)
+
+        # 6. On-target planet with a wide bound companion should WARN (NFPP < 0.10), not FAIL.
+        res_wide_comp = fpp.compute_period_marginalized_fpp(
+            observed_depth_ppm=10500.0,
+            duration_hours=11.6,
+            impact_parameter_b=0.4,
+            rho_star_cgs=RHO_SUN_CGS,
+            host_radius_rsun=1.0,
+            period_posterior=post,
+            blend_assessments=[beb_neighbor],
+            secondary_snr=1.0,
+            centroid_offset_sigma=0.7,
+            rp_rjup=1.0,
+        )
+        self.assertEqual(res_wide_comp.status, "WARN")
+        self.assertLess(res_wide_comp.metrics["nfpp_p50"], 0.10)
+
 
 if __name__ == "__main__":
     absltest.main()

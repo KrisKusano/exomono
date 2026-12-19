@@ -133,12 +133,25 @@ def check_gaia_epoch_rv(
             scatter_kms = float(rv_scatter_kms)
             k_est_ms = math.sqrt(2.0) * scatter_kms * 1000.0
 
+        # Subtract expected Gaia RVS single-star photon-noise floor (Katz et al. 2023)
+        # before inferring a statistically significant binary companion mass.
+        if grvs_mag is not None and math.isfinite(float(grvs_mag)):
+            rvs_floor_kms = max(0.35, 0.35 * (10.0 ** (0.22 * max(float(grvs_mag) - 9.0, 0.0))))
+        else:
+            rvs_floor_kms = 1.0
+        excess_scatter_kms = math.sqrt(max(0.0, scatter_kms ** 2 - (2.5 * rvs_floor_kms) ** 2))
+        k_implied_ms = math.sqrt(2.0) * excess_scatter_kms * 1000.0
+
         m_vals = [
             _rv_mass_mjup_sini(k_est_ms, float(p_d), host_mass_msun, eccentricity) / sin_i_eff
             for p_d in periods
         ]
+        m_imp_vals = [
+            _rv_mass_mjup_sini(k_implied_ms, float(p_d), host_mass_msun, eccentricity) / sin_i_eff
+            for p_d in periods
+        ]
         m_max_p50 = float(np.median(m_vals))
-        m_implied = m_max_p50 if k_est_ms >= 1000.0 else 0.0
+        m_implied = float(np.median(m_imp_vals)) if k_implied_ms >= 1000.0 else 0.0
     else:
         return CheckResult(
             name="gaia_epoch_rv",

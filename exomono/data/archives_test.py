@@ -142,6 +142,27 @@ class ArchivesTest(absltest.TestCase):
             self.assertLess(float(f_ok[2]), 1.0)
             self.assertGreater(float(e_ok[0]), 0.0)
 
+    def test_vizier_tap_timeout_fails_over_to_asu_for_session(self):
+        tap_calls = 0
+        asu_calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal tap_calls, asu_calls
+            if "tapvizier" in str(request.url):
+                tap_calls += 1
+                raise httpx.ReadTimeout("TAP timed out")
+            asu_calls += 1
+            return httpx.Response(200, text="RAJ2000\tDEJ2000\ndeg\tdeg\n---\t---\n277.94\t56.65\n")
+
+        http = httpx.Client(transport=httpx.MockTransport(handler))
+        with archives.ArchiveClient(http_client=http) as client:
+            r1 = client.query_vizier_cone("J/ApJS/258/16/tess-ebs", 277.94, 56.65)
+            r2 = client.query_vizier_cone("B/vsx/vsx", 277.94, 56.65)
+            self.assertEqual(len(r1), 1)
+            self.assertEqual(len(r2), 1)
+            self.assertEqual(tap_calls, 1)
+            self.assertEqual(asu_calls, 2)
+
 
 if __name__ == "__main__":
     absltest.main()

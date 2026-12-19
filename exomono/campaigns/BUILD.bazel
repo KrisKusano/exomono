@@ -115,6 +115,31 @@ py_library(
     ],
 )
 
+py_library(
+    name = "real_sky_eval",
+    srcs = ["real_sky_eval.py"],
+    deps = [
+        ":init",
+        ":pipeline_steps",
+        "//exomono:config",
+        "//exomono:constants",
+        "//exomono/agent:protocol",
+        "//exomono/agent:skeptic",
+        "//exomono/data:archives",
+        "//exomono/data:gaia_dr4",
+        "//exomono/data:tess",
+        "//exomono/detect:detrend",
+        "//exomono/detect:matched_filter",
+        "//exomono/storage:cache_manager",
+        "//exomono/storage:db",
+        "//exomono/vet:schema",
+        "@pypi//lightkurve",
+        "@pypi//numpy",
+        "@pypi//pandas",
+        "@pypi//pydantic",
+    ],
+)
+
 py_test(
     name = "pilot_a_test",
     size = "medium",
