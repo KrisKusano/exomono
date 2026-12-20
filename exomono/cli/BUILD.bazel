@@ -241,6 +241,7 @@ py_test(
         "//exomono:constants",
         "//exomono/agent:protocol",
         "//exomono/campaigns:pipeline_steps",
+        "//exomono/storage:db",
         "//exomono/vet:schema",
         "@pypi//absl_py",
         "@pypi//numpy",

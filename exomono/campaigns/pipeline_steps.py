@@ -1111,14 +1111,34 @@ class CampaignCheckpoint:
         self.completed_keys: set[str] = set()
         self.survivor_packets: list[dict[str, Any]] = []
         self._seen_survivor_ids: set[str] = set()
+        self.counters: dict[str, int] = {}
+        self.hits: list[dict[str, Any]] = []
+        self._seen_hit_ids: set[str] = set()
 
     def load(self) -> None:
         if self.checkpoint_path.exists():
             try:
                 data = json.loads(self.checkpoint_path.read_text(encoding="utf-8"))
                 self.completed_keys = set(str(k) for k in data.get("completed_keys", []))
-            except Exception:  # pylint: disable=broad-except
+                raw_cnt = data.get("counters")
+                if isinstance(raw_cnt, dict):
+                    self.counters = {str(k): int(v) for k, v in raw_cnt.items()}
+                raw_hits = data.get("hits")
+                if isinstance(raw_hits, list):
+                    self.hits = [h for h in raw_hits if isinstance(h, dict)]
+                    self._seen_hit_ids = {
+                        str(h.get("candidate_id")) for h in self.hits if h.get("candidate_id")
+                    }
+            except Exception as exc:  # pylint: disable=broad-except
+                logging.warning(
+                    "Corrupt or unreadable checkpoint %s (%s); starting fresh.",
+                    self.checkpoint_path,
+                    exc,
+                )
                 self.completed_keys = set()
+                self.counters = {}
+                self.hits = []
+                self._seen_hit_ids = set()
         if self.survivor_packets_path.exists():
             try:
                 pkts = json.loads(self.survivor_packets_path.read_text(encoding="utf-8"))
@@ -1127,7 +1147,12 @@ class CampaignCheckpoint:
                     self._seen_survivor_ids = {
                         str(p.get("candidate_id")) for p in pkts if isinstance(p, dict)
                     }
-            except Exception:  # pylint: disable=broad-except
+            except Exception as exc:  # pylint: disable=broad-except
+                logging.warning(
+                    "Corrupt or unreadable survivor packets %s (%s); starting fresh.",
+                    self.survivor_packets_path,
+                    exc,
+                )
                 self.survivor_packets = []
                 self._seen_survivor_ids = set()
 
@@ -1136,6 +1161,12 @@ class CampaignCheckpoint:
 
     def mark_done(self, key: str) -> None:
         self.completed_keys.add(str(key))
+
+    def add_hit(self, hit_dict: dict[str, Any]) -> None:
+        cid = str(hit_dict.get("candidate_id", ""))
+        if cid and cid not in self._seen_hit_ids:
+            self._seen_hit_ids.add(cid)
+            self.hits.append(hit_dict)
 
     def add_survivor_packet(self, packet_dict: dict[str, Any]) -> None:
         cid = str(packet_dict.get("candidate_id", ""))
@@ -1152,6 +1183,8 @@ class CampaignCheckpoint:
                     "updated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                     "n_completed": len(self.completed_keys),
                     "completed_keys": sorted(self.completed_keys),
+                    "counters": self.counters,
+                    "hits": self.hits,
                 },
                 indent=2,
             ),
@@ -1175,32 +1208,51 @@ def run_fast_prefilter_checks(
     flux: Sequence[float] | np.ndarray,
     flux_err: Sequence[float] | np.ndarray | None = None,
     quality: Sequence[int] | np.ndarray | None = None,
+    raw_time_btjd: Sequence[float] | np.ndarray | None = None,
+    raw_quality: Sequence[int] | np.ndarray | None = None,
     sap_bkg: Sequence[float] | np.ndarray | None = None,
     pos_corr1: Sequence[float] | np.ndarray | None = None,
     pos_corr2: Sequence[float] | np.ndarray | None = None,
     ccd_events: Sequence[instrumental.CcdEvent] | None = None,
     camera: int = 1,
     ccd: int = 1,
-    host_radius_rsun: float = 1.0,
+    host_radius_rsun: float | None = None,
     cfg: config.PipelineConfig | None = None,
 ) -> tuple[list[CheckResult], CheckStatus]:
-    """Run fast zero-network kill-switches before heavy TPF / Gaia DataLink downloads."""
+    """Run fast zero-network kill-switches before heavy TPF / Gaia DataLink downloads.
+
+    Uses unfiltered `raw_time_btjd`/`raw_quality` (when supplied) so `FLAG_DESAT`
+    momentum dumps and severe quality flags are never stripped prior to inspection.
+    Only runs the `Rp > max_planet_radius_rjup` morphology kill-switch when the true
+    `host_radius_rsun` is explicitly known (avoiding false rejection of giant planets
+    around small M-dwarfs).
+    """
     cfg = cfg or config.PipelineConfig()
     vet_cfg = cfg.vetting
     t_arr = np.asarray(time_btjd, dtype=float)
     f_arr = np.asarray(flux, dtype=float)
-    fe_arr = np.asarray(flux_err, dtype=float) if flux_err is not None else np.full_like(t_arr, 5e-4)
-    q_arr = np.asarray(quality, dtype=np.int64) if quality is not None else np.zeros(t_arr.size, dtype=np.int64)
+    fe_arr = (
+        np.asarray(flux_err, dtype=float)
+        if flux_err is not None and len(flux_err) == t_arr.size
+        else np.full_like(t_arr, 5e-4)
+    )
+    t_qual = np.asarray(raw_time_btjd, dtype=float) if raw_time_btjd is not None else t_arr
+    if raw_quality is not None and len(raw_quality) == t_qual.size:
+        q_qual = np.asarray(raw_quality, dtype=np.int64)
+    elif quality is not None and len(quality) == t_qual.size:
+        q_qual = np.asarray(quality, dtype=np.int64)
+    else:
+        q_qual = np.zeros(t_qual.size, dtype=np.int64)
 
     checks: list[CheckResult] = [
         instrumental.check_quality_and_pointing(
-            time_btjd=t_arr,
-            quality=q_arr,
+            time_btjd=t_qual,
+            quality=q_qual,
             t0_btjd=t0_btjd,
             duration_hours=duration_hours,
-            sap_bkg=sap_bkg,
-            pos_corr1=pos_corr1,
-            pos_corr2=pos_corr2,
+            sap_bkg=sap_bkg if (sap_bkg is not None and len(sap_bkg) == t_qual.size) else None,
+            pos_corr1=pos_corr1 if (pos_corr1 is not None and len(pos_corr1) == t_qual.size) else None,
+            pos_corr2=pos_corr2 if (pos_corr2 is not None and len(pos_corr2) == t_qual.size) else None,
             cfg=vet_cfg,
         )
     ]
@@ -1215,7 +1267,9 @@ def run_fast_prefilter_checks(
                 target_tic_id=tic_id,
             )
         )
-    if depth_ppm >= 120000.0:
+    # Only apply the morphology radius kill-switch when the true host radius is known
+    # (never assume 1.0 R_sun, which would kill 1 R_J planets around small M-dwarfs!).
+    if host_radius_rsun is not None and host_radius_rsun > 0.0 and depth_ppm >= 120000.0:
         checks.append(
             physics.fit_transit_morphology(
                 time_btjd=t_arr,

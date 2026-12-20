@@ -354,9 +354,13 @@ def run_pilot_a_sweep(
                     predictions.append(pred)
             predictions.sort(key=lambda p: p.priority_score, reverse=True)
 
-            n_resolved_tic = 0
-            n_lcs_scanned = 0
-            hits: list[ModeACandidateResult] = []
+            n_resolved_tic = checkpoint.counters.get("n_resolved_tic", 0) if resume else 0
+            n_lcs_scanned = checkpoint.counters.get("n_lcs_scanned", 0) if resume else 0
+            hits: list[ModeACandidateResult] = (
+                [ModeACandidateResult.model_validate(h) for h in checkpoint.hits]
+                if resume
+                else []
+            )
             triage_entries: list[tuple[DossierData, str]] = []
 
             n_prefiltered = 0
@@ -367,8 +371,10 @@ def run_pilot_a_sweep(
                     continue
                 if not pred.windows:
                     checkpoint.mark_done(str(pred.source_id))
+                    checkpoint.flush()
                     continue
 
+                vis_failed = False
                 try:
                     vis = (
                         sector_predictor(pred.ra_deg, pred.dec_deg)
@@ -378,13 +384,17 @@ def run_pilot_a_sweep(
                 except Exception as exc:  # pylint: disable=broad-except
                     warnings.append(f"Sector predict failed for source {pred.source_id}: {exc}")
                     vis = []
+                    vis_failed = True
 
                 vis_by_sec = {v.sector: v for v in vis}
                 vis_sectors = match_sectors_to_windows(vis, pred.windows, max_sectors=6) if vis else None
                 if vis is not None and len(vis) > 0 and not vis_sectors:
+                    checkpoint.mark_done(str(pred.source_id))
+                    checkpoint.flush()
                     continue
 
                 tic_id = pred.tic_id
+                tic_failed = False
                 if tic_id is None:
                     try:
                         if tic_resolver is not None:
@@ -396,11 +406,16 @@ def run_pilot_a_sweep(
                     except Exception as exc:  # pylint: disable=broad-except
                         warnings.append(f"TIC resolve failed for {pred.source_id}: {exc}")
                         tic_id = None
+                        tic_failed = True
                 if tic_id is None:
+                    if not tic_failed and not vis_failed:
+                        checkpoint.mark_done(str(pred.source_id))
+                        checkpoint.flush()
                     continue
                 n_resolved_tic += 1
 
                 # Fetch TESS light curves (SPOC > TESS-SPOC > QLP > TGLC)
+                lc_fetch_failed = False
                 try:
                     if lc_fetcher is not None:
                         lcs = lc_fetcher(tic_id, vis_sectors)
@@ -415,8 +430,15 @@ def run_pilot_a_sweep(
                 except Exception as exc:  # pylint: disable=broad-except
                     warnings.append(f"TESS fetch failed for TIC {tic_id}: {exc}")
                     lcs = []
+                    lc_fetch_failed = True
 
+                if lc_fetch_failed:
+                    continue
                 if not lcs:
+                    checkpoint.mark_done(str(pred.source_id))
+                    checkpoint.counters["n_resolved_tic"] = n_resolved_tic
+                    checkpoint.counters["n_lcs_scanned"] = n_lcs_scanned
+                    checkpoint.flush()
                     continue
 
                 best_by_sec: dict[int, tess.TessLightCurveData] = {}
@@ -440,17 +462,27 @@ def run_pilot_a_sweep(
                         if len(lc.quality) == len(raw_t)
                         else np.zeros_like(raw_t, dtype=np.int64)
                     )
-                    good = tess.quality_good_mask(raw_q) & np.isfinite(raw_t) & np.isfinite(raw_f)
+                    good = (
+                        tess.quality_good_mask(raw_q)
+                        & np.isfinite(raw_t)
+                        & np.isfinite(raw_f)
+                        & (raw_f > 0.0)
+                    )
                     if int(np.sum(good)) < 20:
                         continue
                     n_lcs_scanned += 1
-                    t_good = raw_t[good]
-                    f_good = raw_f[good]
-                    fe_good = raw_fe[good]
-                    q_good = raw_q[good]
-                    sap_bkg_g = np.asarray(lc.sap_bkg, dtype=float)[good] if len(lc.sap_bkg) == len(raw_t) else None
-                    pos1_g = np.asarray(lc.pos_corr1, dtype=float)[good] if len(lc.pos_corr1) == len(raw_t) else None
-                    pos2_g = np.asarray(lc.pos_corr2, dtype=float)[good] if len(lc.pos_corr2) == len(raw_t) else None
+                    g_idx = np.where(good)[0]
+                    g_ord = g_idx[np.argsort(raw_t[g_idx])]
+                    t_good = raw_t[g_ord]
+                    f_good = raw_f[g_ord]
+                    fe_good = raw_fe[g_ord]
+                    q_good = raw_q[g_ord]
+                    raw_sap_bkg = np.asarray(lc.sap_bkg, dtype=float) if len(lc.sap_bkg) == len(raw_t) else None
+                    raw_pos1 = np.asarray(lc.pos_corr1, dtype=float) if len(lc.pos_corr1) == len(raw_t) else None
+                    raw_pos2 = np.asarray(lc.pos_corr2, dtype=float) if len(lc.pos_corr2) == len(raw_t) else None
+                    sap_bkg_g = raw_sap_bkg[g_ord] if raw_sap_bkg is not None else None
+                    pos1_g = raw_pos1[g_ord] if raw_pos1 is not None else None
+                    pos2_g = raw_pos2[g_ord] if raw_pos2 is not None else None
 
                     det = detrend.detrend_lightcurve(t_good, f_good, cfg=cfg.detrend)
                     t_min, t_max = float(det.time_btjd[0]), float(det.time_btjd[-1])
@@ -502,11 +534,14 @@ def run_pilot_a_sweep(
                                     flux=det.detrended_flux,
                                     flux_err=fe_norm,
                                     quality=q_good,
-                                    sap_bkg=sap_bkg_g,
-                                    pos_corr1=pos1_g,
-                                    pos_corr2=pos2_g,
+                                    raw_time_btjd=raw_t,
+                                    raw_quality=raw_q,
+                                    sap_bkg=raw_sap_bkg,
+                                    pos_corr1=raw_pos1,
+                                    pos_corr2=raw_pos2,
                                     camera=cam_id,
                                     ccd=ccd_id,
+                                    host_radius_rsun=None,
                                     cfg=cfg,
                                 )
                                 if pre_status == "FAIL":
@@ -528,28 +563,28 @@ def run_pilot_a_sweep(
                                         config_hash=cfg.config_hash(),
                                         snr=hit.snr_red,
                                     )
-                                    hits.append(
-                                        ModeACandidateResult(
-                                            candidate_id=cand_id,
-                                            source_id=pred.source_id,
-                                            tic_id=tic_id,
-                                            sector=lc.sector,
-                                            transit_prob_posterior=pred.transit_prob_posterior,
-                                            window_t_conj_btjd=win.t_conj_btjd,
-                                            window_half_width_days=half_w,
-                                            in_tess_years12=win.in_tess_years12,
-                                            t0_btjd=hit.t0_btjd,
-                                            duration_hours=hit.duration_hours,
-                                            depth_ppm=hit.depth_ppm,
-                                            snr_red=hit.snr_red,
-                                            look_elsewhere_trials=trials,
-                                            raw_p_value=p_raw,
-                                            corrected_p_value=p_corr,
-                                            aggregate_vetting_status="FAIL",
-                                            skeptic_disposition="REJECT",
-                                            dossier_html_path=None,
-                                        )
+                                    fast_hit = ModeACandidateResult(
+                                        candidate_id=cand_id,
+                                        source_id=pred.source_id,
+                                        tic_id=tic_id,
+                                        sector=lc.sector,
+                                        transit_prob_posterior=pred.transit_prob_posterior,
+                                        window_t_conj_btjd=win.t_conj_btjd,
+                                        window_half_width_days=half_w,
+                                        in_tess_years12=win.in_tess_years12,
+                                        t0_btjd=hit.t0_btjd,
+                                        duration_hours=hit.duration_hours,
+                                        depth_ppm=hit.depth_ppm,
+                                        snr_red=hit.snr_red,
+                                        look_elsewhere_trials=trials,
+                                        raw_p_value=p_raw,
+                                        corrected_p_value=p_corr,
+                                        aggregate_vetting_status="FAIL",
+                                        skeptic_disposition="REJECT",
+                                        dossier_html_path=None,
                                     )
+                                    hits.append(fast_hit)
+                                    checkpoint.add_hit(fast_hit.model_dump(mode="json"))
                                     continue
 
                             telemetry = gather_candidate_telemetry(
@@ -703,39 +738,40 @@ def run_pilot_a_sweep(
                                 period_posterior=post,
                             )
                             triage_entries.append((dossier_obj, Path(bun["html_path"]).name))
-                            hits.append(
-                                ModeACandidateResult(
-                                    candidate_id=cand_id,
-                                    source_id=pred.source_id,
-                                    tic_id=tic_id,
-                                    sector=lc.sector,
-                                    transit_prob_posterior=pred.transit_prob_posterior,
-                                    window_t_conj_btjd=win.t_conj_btjd,
-                                    window_half_width_days=half_w,
-                                    in_tess_years12=win.in_tess_years12,
-                                    t0_btjd=hit.t0_btjd,
-                                    duration_hours=hit.duration_hours,
-                                    depth_ppm=hit.depth_ppm,
-                                    snr_red=hit.snr_red,
-                                    look_elsewhere_trials=trials,
-                                    raw_p_value=p_raw,
-                                    corrected_p_value=p_corr,
-                                    aggregate_vetting_status=agg,
-                                    skeptic_disposition=verdict.disposition,
-                                    dossier_html_path=bun["html_path"],
-                                )
+                            full_hit = ModeACandidateResult(
+                                candidate_id=cand_id,
+                                source_id=pred.source_id,
+                                tic_id=tic_id,
+                                sector=lc.sector,
+                                transit_prob_posterior=pred.transit_prob_posterior,
+                                window_t_conj_btjd=win.t_conj_btjd,
+                                window_half_width_days=half_w,
+                                in_tess_years12=win.in_tess_years12,
+                                t0_btjd=hit.t0_btjd,
+                                duration_hours=hit.duration_hours,
+                                depth_ppm=hit.depth_ppm,
+                                snr_red=hit.snr_red,
+                                look_elsewhere_trials=trials,
+                                raw_p_value=p_raw,
+                                corrected_p_value=p_corr,
+                                aggregate_vetting_status=agg,
+                                skeptic_disposition=verdict.disposition,
+                                dossier_html_path=bun["html_path"],
                             )
+                            hits.append(full_hit)
+                            checkpoint.add_hit(full_hit.model_dump(mode="json"))
 
                 checkpoint.mark_done(str(pred.source_id))
-                if idx_p % 5 == 0:
-                    checkpoint.flush()
-                    if not offline:
-                        print(
-                            f"[Mode A {idx_p}/{len(predictions)}] resolved={n_resolved_tic} "
-                            f"lcs={n_lcs_scanned} hits={len(hits)} prefiltered={n_prefiltered} "
-                            f"non_fail_survivors={len(checkpoint.survivor_packets)}",
-                            flush=True,
-                        )
+                checkpoint.counters["n_resolved_tic"] = n_resolved_tic
+                checkpoint.counters["n_lcs_scanned"] = n_lcs_scanned
+                checkpoint.flush()
+                if idx_p % 5 == 0 and not offline:
+                    print(
+                        f"[Mode A {idx_p}/{len(predictions)}] resolved={n_resolved_tic} "
+                        f"lcs={n_lcs_scanned} hits={len(hits)} prefiltered={n_prefiltered} "
+                        f"non_fail_survivors={len(checkpoint.survivor_packets)}",
+                        flush=True,
+                    )
 
             checkpoint.flush()
             if triage_entries:
