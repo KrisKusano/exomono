@@ -77,6 +77,68 @@ class TessDataTest(absltest.TestCase):
         self.assertTrue(p.exists())
         self.assertFalse(Path("999999-targ.fits").exists())
 
+    def test_fetch_lightcurves_deduplicates_best_author_per_sector_before_download(self):
+        from unittest import mock
+
+        def _make_row(author: str, sector: int, cadence_s: float):
+            fake_lc = mock.Mock()
+            fake_lc.time = mock.Mock(value=np.array([1800.0, 1800.1]))
+            fake_lc.flux = mock.Mock(value=np.array([1.0, 1.0]))
+            fake_lc.flux_err = mock.Mock(value=np.array([1e-4, 1e-4]))
+            fake_lc.quality = mock.Mock(value=np.array([0, 0]))
+            fake_lc.colnames = []
+            row = mock.Mock()
+            row.author = [author]
+            row.mission = [f"TESS Sector {sector:02d}"]
+            row.exptime = [mock.Mock(value=cadence_s)]
+            row.download = mock.Mock(return_value=fake_lc)
+            return row
+
+        r_s14_tglc = _make_row("TGLC", 14, 1800.0)
+        r_s14_qlp = _make_row("QLP", 14, 1800.0)
+        r_s14_spoc20 = _make_row("SPOC", 14, 20.0)
+        r_s14_spoc120 = _make_row("SPOC", 14, 120.0)
+        r_s15_qlp = _make_row("QLP", 15, 1800.0)
+        r_s15_tspoc = _make_row("TESS-SPOC", 15, 1800.0)
+
+        cli = tess.TessClient(cache=None, mast_timeout_sec=30.0)
+        with mock.patch(
+            "lightkurve.search_lightcurve",
+            return_value=[r_s14_tglc, r_s14_qlp, r_s14_spoc20, r_s14_spoc120, r_s15_qlp, r_s15_tspoc],
+        ):
+            lcs = cli.fetch_lightcurves(
+                tic_id=123456,
+                authors=("SPOC", "TESS-SPOC", "QLP", "TGLC"),
+            )
+
+        self.assertEqual(len(lcs), 2)
+        self.assertEqual([(lc.sector, lc.author, lc.cadence_sec) for lc in lcs], [
+            (14, "SPOC", 120.0),
+            (15, "TESS-SPOC", 1800.0),
+        ])
+        self.assertEqual(r_s14_spoc120.download.call_count, 1)
+        self.assertEqual(r_s15_tspoc.download.call_count, 1)
+        self.assertEqual(r_s14_tglc.download.call_count, 0)
+        self.assertEqual(r_s14_qlp.download.call_count, 0)
+        self.assertEqual(r_s14_spoc20.download.call_count, 0)
+        self.assertEqual(r_s15_qlp.download.call_count, 0)
+
+    def test_fetch_lightcurves_timeout_guard_and_mast_timeout(self):
+        import time
+        from unittest import mock
+        from astroquery.mast import Observations
+
+        cli = tess.TessClient(cache=None, mast_timeout_sec=30.0, per_target_timeout_sec=0.15)
+        self.assertLessEqual(Observations.TIMEOUT, 30)
+
+        def _slow_search(*_args, **_kwargs):
+            time.sleep(0.5)
+            return []
+
+        with mock.patch("lightkurve.search_lightcurve", side_effect=_slow_search):
+            with self.assertRaises(TimeoutError):
+                cli.fetch_lightcurves(tic_id=123456)
+
 
 if __name__ == "__main__":
     absltest.main()
