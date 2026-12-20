@@ -15,10 +15,12 @@ from exomono import config
 from exomono.agent.protocol import build_skeptic_packet
 from exomono.agent.skeptic import run_skeptic_review
 from exomono.campaigns.pipeline_steps import (
+    CampaignCheckpoint,
     build_chromaticity_and_packet_summaries,
     gather_candidate_telemetry,
     persist_vetting_results_for_candidate,
     render_candidate_dossier_bundle,
+    run_fast_prefilter_checks,
     run_vetting_gauntlet_for_candidate,
 )
 from exomono.data import gaia_dr4, tess
@@ -210,12 +212,20 @@ def run_pilot_c_sweep(
     sector_predictor: Callable[[float, float], list[tess.TessSectorVisibility]] | None = None,
     lc_fetcher: Callable[[int, Sequence[int] | None], list[tess.TessLightCurveData]] | None = None,
     offline: bool = False,
+    resume: bool = False,
+    fast_prefilter: bool = True,
 ) -> PilotCReport:
     """Execute Mode C (Gaia DR4 Acceleration / HGCA) multi-sector TESS sweep."""
     cfg = cfg or config.PipelineConfig()
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     dossier_dir = out_dir / "pilot_c_dossiers"
+    checkpoint = CampaignCheckpoint(
+        out_dir / "pilot_c_checkpoint.json",
+        out_dir / "pilot_c_survivor_packets.json",
+    )
+    if resume:
+        checkpoint.load()
     warnings: list[str] = []
     discovered: list[str] = []
 
@@ -226,9 +236,9 @@ def run_pilot_c_sweep(
             max_bytes=int(cfg.cache_max_gb * 1024**3),
         )
         own_g = gaia_client is None and not offline
-        g_cli = gaia_client or (gaia_dr4.GaiaDR4Client(cache=cache, timeout_sec=20.0) if not offline else None)
+        g_cli = gaia_client or (gaia_dr4.GaiaDR4Client(cache=cache, timeout_sec=12.0) if not offline else None)
         own_a = archive_client is None and not offline
-        a_cli = archive_client or (ArchiveClient(timeout_sec=5.0) if own_a else None)
+        a_cli = archive_client or (ArchiveClient(timeout_sec=15.0) if own_a else None)
         t_cli = tess.TessClient(cache=cache) if lc_fetcher is None else None
 
         try:
@@ -251,6 +261,9 @@ def run_pilot_c_sweep(
             vis_by_source: dict[int, list[tess.TessSectorVisibility]] = {}
 
             for cand in raw_cands:
+                if resume and checkpoint.is_done(str(cand.source_id)):
+                    enriched_cands.append(cand)
+                    continue
                 tic_id = cand.tic_id
                 if tic_id is None:
                     try:
@@ -276,11 +289,18 @@ def run_pilot_c_sweep(
             ranked = ap.rank_acceleration_candidates(enriched_cands)[:max_targets]
             n_resolved_tic = sum(1 for c in ranked if c.tic_id is not None)
 
-            n_lcs_scanned = 0
-            hits: list[PilotCHitResult] = []
+            n_lcs_scanned = checkpoint.counters.get("n_lcs_scanned", 0) if resume else 0
+            hits: list[PilotCHitResult] = (
+                [PilotCHitResult.model_validate(h) for h in checkpoint.hits]
+                if resume
+                else []
+            )
             triage_entries: list[tuple[DossierData, str]] = []
 
-            for cand in ranked:
+            n_prefiltered = 0
+            for idx_c, cand in enumerate(ranked, 1):
+                if resume and checkpoint.is_done(str(cand.source_id)):
+                    continue
                 if cand.tic_id is None:
                     continue
                 vis_c = vis_by_source.get(cand.source_id, [])
@@ -289,6 +309,7 @@ def run_pilot_c_sweep(
                 y12 = [s for s in all_secs if s <= 26]
                 later = [s for s in all_secs if s > 26]
                 vis_secs = (y12 + later)[:6]
+                lc_fetch_failed = False
                 try:
                     if lc_fetcher is not None:
                         lcs = lc_fetcher(cand.tic_id, vis_secs or None)
@@ -303,6 +324,10 @@ def run_pilot_c_sweep(
                 except Exception as exc:  # pylint: disable=broad-except
                     warnings.append(f"TESS fetch failed for TIC {cand.tic_id}: {exc}")
                     lcs = []
+                    lc_fetch_failed = True
+
+                if lc_fetch_failed:
+                    continue
 
                 best_by_sec: dict[int, tess.TessLightCurveData] = {}
                 auth_rank = {"SPOC": 0, "TESS-SPOC": 1, "QLP": 2, "TGLC": 3}
@@ -323,18 +348,29 @@ def run_pilot_c_sweep(
                         if len(lc.quality) == len(raw_t)
                         else np.zeros_like(raw_t, dtype=np.int64)
                     )
-                    good = tess.quality_good_mask(raw_q) & np.isfinite(raw_t) & np.isfinite(raw_f)
+                    good = (
+                        tess.quality_good_mask(raw_q)
+                        & np.isfinite(raw_t)
+                        & np.isfinite(raw_f)
+                        & (raw_f > 0.0)
+                    )
                     if int(np.sum(good)) < 25:
                         continue
                     n_lcs_scanned += 1
-                    f_good = raw_f[good]
-                    fe_good = raw_fe[good]
-                    q_good = raw_q[good]
-                    sap_bkg_g = np.asarray(lc.sap_bkg, dtype=float)[good] if len(lc.sap_bkg) == len(raw_t) else None
-                    pos1_g = np.asarray(lc.pos_corr1, dtype=float)[good] if len(lc.pos_corr1) == len(raw_t) else None
-                    pos2_g = np.asarray(lc.pos_corr2, dtype=float)[good] if len(lc.pos_corr2) == len(raw_t) else None
+                    g_idx = np.where(good)[0]
+                    g_ord = g_idx[np.argsort(raw_t[g_idx])]
+                    t_good = raw_t[g_ord]
+                    f_good = raw_f[g_ord]
+                    fe_good = raw_fe[g_ord]
+                    q_good = raw_q[g_ord]
+                    raw_sap_bkg = np.asarray(lc.sap_bkg, dtype=float) if len(lc.sap_bkg) == len(raw_t) else None
+                    raw_pos1 = np.asarray(lc.pos_corr1, dtype=float) if len(lc.pos_corr1) == len(raw_t) else None
+                    raw_pos2 = np.asarray(lc.pos_corr2, dtype=float) if len(lc.pos_corr2) == len(raw_t) else None
+                    sap_bkg_g = raw_sap_bkg[g_ord] if raw_sap_bkg is not None else None
+                    pos1_g = raw_pos1[g_ord] if raw_pos1 is not None else None
+                    pos2_g = raw_pos2[g_ord] if raw_pos2 is not None else None
 
-                    det = detrend.detrend_lightcurve(raw_t[good], f_good, cfg=cfg.detrend)
+                    det = detrend.detrend_lightcurve(t_good, f_good, cfg=cfg.detrend)
                     cands_found = matched_filter.scan_single_transits(
                         det.time_btjd,
                         det.detrended_flux,
@@ -352,6 +388,69 @@ def run_pilot_c_sweep(
                             break
                         target_hits_vetted += 1
                         cid = f"modec_tic{cand.tic_id}_s{lc.sector}_t{hit.t0_btjd:.2f}"
+                        med_f = float(np.nanmedian(f_good))
+                        fe_norm = (fe_good / med_f) if med_f > 0 else fe_good
+
+                        if fast_prefilter:
+                            pre_checks, pre_status = run_fast_prefilter_checks(
+                                tic_id=cand.tic_id,
+                                t0_btjd=hit.t0_btjd,
+                                duration_hours=hit.duration_hours,
+                                depth_ppm=hit.depth_ppm,
+                                sector=lc.sector,
+                                time_btjd=det.time_btjd,
+                                flux=det.detrended_flux,
+                                flux_err=fe_norm,
+                                quality=q_good,
+                                raw_time_btjd=raw_t,
+                                raw_quality=raw_q,
+                                sap_bkg=raw_sap_bkg,
+                                pos_corr1=raw_pos1,
+                                pos_corr2=raw_pos2,
+                                camera=cam_id,
+                                ccd=ccd_id,
+                                host_radius_rsun=None,
+                                cfg=cfg,
+                            )
+                            if pre_status == "FAIL":
+                                n_prefiltered += 1
+                                persist_vetting_results_for_candidate(
+                                    store=store,
+                                    candidate_id=cid,
+                                    tic_id=cand.tic_id,
+                                    t0_btjd=hit.t0_btjd,
+                                    duration_hours=hit.duration_hours,
+                                    depth_ppm=hit.depth_ppm,
+                                    sector=lc.sector,
+                                    results=pre_checks,
+                                    ra_deg=cand.ra_deg,
+                                    dec_deg=cand.dec_deg,
+                                    gaia_source_id=cand.source_id,
+                                    run_id="pilot_c",
+                                    discovery_mode="mode_c_accel",
+                                    config_hash=cfg.config_hash(),
+                                    snr=hit.snr_red,
+                                )
+                                fast_hit = PilotCHitResult(
+                                    candidate_id=cid,
+                                    source_id=cand.source_id,
+                                    tic_id=cand.tic_id,
+                                    sector=lc.sector,
+                                    accel_significance=cand.accel_significance,
+                                    hgca_chi2=cand.hgca_chi2,
+                                    priority_score=cand.priority_score,
+                                    t0_btjd=hit.t0_btjd,
+                                    duration_hours=hit.duration_hours,
+                                    depth_ppm=hit.depth_ppm,
+                                    snr_red=hit.snr_red,
+                                    aggregate_vetting_status="FAIL",
+                                    skeptic_disposition="REJECT",
+                                    dossier_html_path=None,
+                                )
+                                hits.append(fast_hit)
+                                checkpoint.add_hit(fast_hit.model_dump(mode="json"))
+                                continue
+
                         telemetry = gather_candidate_telemetry(
                             tic_id=cand.tic_id,
                             ra_deg=cand.ra_deg,
@@ -368,8 +467,6 @@ def run_pilot_c_sweep(
                             offline=offline,
                         )
                         warnings.extend(telemetry.warnings)
-                        med_f = float(np.nanmedian(f_good))
-                        fe_norm = (fe_good / med_f) if med_f > 0 else fe_good
                         vet_results, post = run_vetting_gauntlet_for_candidate(
                             tic_id=cand.tic_id,
                             t0_btjd=hit.t0_btjd,
@@ -461,6 +558,8 @@ def run_pilot_c_sweep(
                             sector=lc.sector,
                             run_id="pilot_c",
                         )
+                        if agg != "FAIL":
+                            checkpoint.add_survivor_packet(pkt.model_dump(mode="json"))
                         dossier_obj = DossierData(
                             candidate_id=cid,
                             tic_id=cand.tic_id,
@@ -503,25 +602,37 @@ def run_pilot_c_sweep(
                             period_posterior=post,
                         )
                         triage_entries.append((dossier_obj, Path(bun["html_path"]).name))
-                        hits.append(
-                            PilotCHitResult(
-                                candidate_id=cid,
-                                source_id=cand.source_id,
-                                tic_id=cand.tic_id,
-                                sector=lc.sector,
-                                accel_significance=cand.accel_significance,
-                                hgca_chi2=cand.hgca_chi2,
-                                priority_score=cand.priority_score,
-                                t0_btjd=hit.t0_btjd,
-                                duration_hours=hit.duration_hours,
-                                depth_ppm=hit.depth_ppm,
-                                snr_red=hit.snr_red,
-                                aggregate_vetting_status=agg,
-                                skeptic_disposition=verdict.disposition,
-                                dossier_html_path=bun["html_path"],
-                            )
+                        full_hit = PilotCHitResult(
+                            candidate_id=cid,
+                            source_id=cand.source_id,
+                            tic_id=cand.tic_id,
+                            sector=lc.sector,
+                            accel_significance=cand.accel_significance,
+                            hgca_chi2=cand.hgca_chi2,
+                            priority_score=cand.priority_score,
+                            t0_btjd=hit.t0_btjd,
+                            duration_hours=hit.duration_hours,
+                            depth_ppm=hit.depth_ppm,
+                            snr_red=hit.snr_red,
+                            aggregate_vetting_status=agg,
+                            skeptic_disposition=verdict.disposition,
+                            dossier_html_path=bun["html_path"],
                         )
+                        hits.append(full_hit)
+                        checkpoint.add_hit(full_hit.model_dump(mode="json"))
 
+                checkpoint.mark_done(str(cand.source_id))
+                checkpoint.counters["n_lcs_scanned"] = n_lcs_scanned
+                checkpoint.flush()
+                if idx_c % 5 == 0 and not offline:
+                    print(
+                        f"[Mode C {idx_c}/{len(ranked)}] lcs={n_lcs_scanned} "
+                        f"hits={len(hits)} prefiltered={n_prefiltered} "
+                        f"non_fail_survivors={len(checkpoint.survivor_packets)}",
+                        flush=True,
+                    )
+
+            checkpoint.flush()
             if triage_entries:
                 build_triage_index_html(triage_entries, dossier_dir / "index.html")
         finally:
