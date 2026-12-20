@@ -175,19 +175,34 @@ def check_asteroid_crossing(
             half_d = 0.5 * (duration_hours / 24.0)
             epochs_btjd = [t0_btjd - half_d, t0_btjd, t0_btjd + half_d]
         by_zone: dict[tuple[str, bool], SkyBoTMatch] = {}
-        for ep in epochs_btjd:
-            ep_matches = archive_client.query_skybot_asteroids(
-                ra_deg=ra_deg,
-                dec_deg=dec_deg,
-                epoch_jd=ep + BTJD_OFFSET,
-                aperture_radius_arcsec=aperture_radius_arcsec,
-                background_annulus_arcsec=background_annulus_arcsec,
+        try:
+            for ep in epochs_btjd:
+                ep_matches = archive_client.query_skybot_asteroids(
+                    ra_deg=ra_deg,
+                    dec_deg=dec_deg,
+                    epoch_jd=ep + BTJD_OFFSET,
+                    aperture_radius_arcsec=aperture_radius_arcsec,
+                    background_annulus_arcsec=background_annulus_arcsec,
+                )
+                for m in ep_matches:
+                    key = (m.name, bool(m.in_background_annulus))
+                    prev = by_zone.get(key)
+                    if prev is None or m.separation_arcsec < prev.separation_arcsec:
+                        by_zone[key] = m
+        except Exception as exc:  # pylint: disable=broad-except
+            return CheckResult(
+                name="asteroid_crossing",
+                status="WARN",
+                score=0.5,
+                metrics={
+                    "n_aperture_matches": 0,
+                    "n_background_matches": 0,
+                    "brightest_vmag": None,
+                    "closest_sep_arcsec": None,
+                    "query_error": str(exc),
+                },
+                explanation=f"SkyBoT asteroid query failed ({exc}); treating as WARN.",
             )
-            for m in ep_matches:
-                key = (m.name, bool(m.in_background_annulus))
-                prev = by_zone.get(key)
-                if prev is None or m.separation_arcsec < prev.separation_arcsec:
-                    by_zone[key] = m
         resolved_matches = list(by_zone.values())
     else:
         return CheckResult(
