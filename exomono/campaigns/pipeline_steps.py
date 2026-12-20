@@ -37,6 +37,8 @@ class CandidateTelemetry(BaseModel):
     """Multi-modal host, Gaia DR4, neighbor, and TPF telemetry for one candidate."""
 
     tic_id: int
+    ra_deg: float = 0.0
+    dec_deg: float = 0.0
     gaia_source_id: int | None = None
     tmag: float = 10.0
     host_radius_rsun: float = 1.0
@@ -233,8 +235,9 @@ def fetch_host_stellar_params(
 
     owns_http = http_client is None
     h_cli = http_client or httpx.Client(timeout=12.0)
+    missing_coords = abs(float(ra_deg)) < 1e-6 and abs(float(dec_deg)) < 1e-6
     try:
-        if abs(float(ra_deg)) < 1e-6 and abs(float(dec_deg)) < 1e-6:
+        if missing_coords:
             req = {
                 "service": "Mast.Catalogs.Filtered.Tic",
                 "params": {
@@ -258,10 +261,11 @@ def fetch_host_stellar_params(
         rows = resp.json().get("data", [])
         match = next((r for r in rows if str(r.get("ID")) == str(tic_id)), rows[0] if rows else None)
         if match is not None:
-            if (v := _opt_float(match.get("ra"))) is not None and abs(float(ra_deg)) < 1e-6:
-                out["ra_deg"] = v
-            if (v := _opt_float(match.get("dec"))) is not None and abs(float(dec_deg)) < 1e-6:
-                out["dec_deg"] = v
+            if missing_coords:
+                if (v := _opt_float(match.get("ra"))) is not None:
+                    out["ra_deg"] = v
+                if (v := _opt_float(match.get("dec"))) is not None:
+                    out["dec_deg"] = v
             if (v := _opt_float(match.get("Tmag"))) is not None:
                 out["tmag"] = v
             if (v := _opt_float(match.get("rad"))) is not None and v > 0.0:
@@ -306,10 +310,12 @@ def fetch_host_stellar_params(
                 )
             else:
                 rad_deg = 4.0 / 3600.0
+                q_ra = float(out["ra_deg"])
+                q_dec = float(out["dec_deg"])
                 adql = (
                     f"SELECT TOP 1 {g_cols} FROM gaiadr4.gaia_source "
                     f"WHERE 1=CONTAINS(POINT('ICRS', ra, dec), "
-                    f"CIRCLE('ICRS', {ra_deg:.7f}, {dec_deg:.7f}, {rad_deg:.6f}))"
+                    f"CIRCLE('ICRS', {q_ra:.7f}, {q_dec:.7f}, {rad_deg:.6f}))"
                 )
             g_rows = gaia_client.query_adql(adql)
             if g_rows:
@@ -593,6 +599,8 @@ def gather_candidate_telemetry(
 
     return CandidateTelemetry(
         tic_id=tic_id,
+        ra_deg=eff_ra,
+        dec_deg=eff_dec,
         gaia_source_id=eff_gid,
         tmag=float(host_params["tmag"]),
         host_radius_rsun=float(host_params["host_radius_rsun"]),
@@ -893,9 +901,11 @@ def run_vetting_gauntlet_for_candidate(
         )
 
     sec_snr = r_sec.metrics.get("max_secondary_snr")
-    eff_sec_snr = float(sec_snr) if sec_snr is not None else None
-    if eff_sec_snr is not None and r_sec.status != "FAIL" and eff_sec_snr >= 6.0:
-        eff_sec_snr = 4.5
+    # Do not leak an unreliable/guarded (non-FAIL) >= 3-sigma centroid offset into FPP,
+    # where >= 3.0 sigma exponentially crushes target likelihood and blows up NFPP.
+    eff_centroid_sigma = centroid_sigma
+    if eff_centroid_sigma is not None and eff_centroid_sigma >= 3.0 and r_dia.status != "FAIL":
+        eff_centroid_sigma = None
     results.append(
         fpp.compute_period_marginalized_fpp(
             observed_depth_ppm=depth_ppm,
@@ -909,10 +919,11 @@ def run_vetting_gauntlet_for_candidate(
             period_posterior=period_post,
             blend_assessments=blend_assessments,
             dilution_factor=dilution_factor,
-            secondary_snr=eff_sec_snr,
+            secondary_snr=float(sec_snr) if sec_snr is not None else None,
+            secondary_status=r_sec.status,
             v_shaped=v_shaped,
             has_high_res_imaging=has_high_res_imaging,
-            centroid_offset_sigma=centroid_sigma,
+            centroid_offset_sigma=eff_centroid_sigma,
             rp_rjup=rp_fit,
         )
     )

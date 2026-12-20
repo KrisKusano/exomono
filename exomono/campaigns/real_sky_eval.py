@@ -245,16 +245,16 @@ CURATED_REAL_SKY_TARGETS: list[EvalTarget] = [
         tier="Tier 4: Long-Period Impostor",
         label="negative",
         fallback_period_days=61.777,
-        fallback_t0_btjd=1369.59,
+        fallback_t0_btjd=1397.77783,
         fallback_duration_hours=6.5,
         fallback_depth_ppm=22000.0,
-        preferred_sectors=[2],
-        notes="61.8 d G+M5V low-mass eclipsing binary found as a TESS single transit (Gill et al. 2020).",
+        preferred_sectors=[3],
+        notes="61.8 d G+M5V low-mass eclipsing binary found as a TESS Sector 3 single transit (Gill et al. 2020).",
     ),
     EvalTarget(
         eval_id="eval_15",
         name="TOI-222 (LMEB)",
-        tic_id=238855958,
+        tic_id=144440290,
         tier="Tier 4: Long-Period Impostor",
         label="negative",
         toi_id="222.01",
@@ -263,7 +263,7 @@ CURATED_REAL_SKY_TARGETS: list[EvalTarget] = [
         fallback_duration_hours=5.5,
         fallback_depth_ppm=16000.0,
         preferred_sectors=[2],
-        notes="33.9 d F+M-dwarf low-mass eclipsing binary (first TESS single-transit LMEB, Sector 2).",
+        notes="33.9 d F+M-dwarf low-mass eclipsing binary (Lendl et al. 2020; TIC 144440290, Sector 2).",
     ),
 ]
 
@@ -468,11 +468,13 @@ def _pick_candidate_sectors(
 def _load_cached_lightcurves(
     cache_root: Path,
     tic_id: int,
+    preferred_sectors: list[int] | None = None,
 ) -> list[tess.TessLightCurveData]:
     """Load already-cached Tier-1 TESS parquet light curves directly without MAST search."""
     tic_dir = cache_root / "tier1" / "tess" / f"tic_{int(tic_id)}"
     if not tic_dir.exists():
         return []
+    pref_set = set(preferred_sectors) if preferred_sectors else None
     out: list[tess.TessLightCurveData] = []
     # Prefer SPOC 120s first, then TESS-SPOC, then QLP
     files = sorted(
@@ -487,6 +489,8 @@ def _load_cached_lightcurves(
             stem = pf.stem  # e.g. s039_SPOC_120s
             parts = stem.split("_")
             sec = int(parts[0].lstrip("s"))
+            if pref_set is not None and sec not in pref_set:
+                continue
             author = parts[1] if len(parts) > 1 else "SPOC"
             cad = float(parts[2].rstrip("s")) if len(parts) > 2 else 120.0
             df = pd.read_parquet(pf)
@@ -547,7 +551,9 @@ def run_real_sky_evaluation(
                     rec.ref_depth_ppm = ref["depth_ppm"]
 
                     # Prefer already-cached Tier-1 TESS light curves (instant); fall back to MAST.
-                    lcs = _load_cached_lightcurves(cache_root, tgt.tic_id)
+                    lcs = _load_cached_lightcurves(
+                        cache_root, tgt.tic_id, preferred_sectors=tgt.preferred_sectors
+                    )
                     if not lcs:
                         cand_secs = _pick_candidate_sectors(
                             tgt.tic_id,
@@ -689,15 +695,15 @@ def run_real_sky_evaluation(
                         offline=False,
                     )
 
-                    # 4. Run full deterministic vetting gauntlet
+                    # 4. Run full deterministic vetting gauntlet using TIC-resolved coordinates
                     checks, _post = run_vetting_gauntlet_for_candidate(
                         tic_id=tgt.tic_id,
                         t0_btjd=use_t0,
                         duration_hours=use_dur,
                         depth_ppm=use_depth,
                         sector=rec.sector_used,
-                        ra_deg=ra_deg,
-                        dec_deg=dec_deg,
+                        ra_deg=telemetry.ra_deg,
+                        dec_deg=telemetry.dec_deg,
                         tmag=telemetry.tmag,
                         host_radius_rsun=telemetry.host_radius_rsun,
                         host_radius_err_rsun=telemetry.host_radius_err_rsun,

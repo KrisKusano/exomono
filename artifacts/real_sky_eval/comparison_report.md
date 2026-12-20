@@ -7,28 +7,28 @@
 
 | Metric | Run 1 (Non-LLM) | Run 2 (Antigravity LLM) |
 | :--- | ---: | ---: |
-| **Positive Strict TPR (`CANDIDATE`)** | 10/12 | 4/12 |
-| **Positive Survival (`CANDIDATE` + `HOLD`)** | 11/12 | 12/12 |
-| **Negative Strict Rejection (`REJECT`)** | 1/2 | 1/2 |
-| **Negative Specificity (Non-`CANDIDATE`)** | 1/2 | 1/2 |
-| **Citation Validation Pass Rate** | 14/14 | 14/14 |
+| **Positive Strict TPR (`CANDIDATE`)** | 7/12 | 1/12 |
+| **Positive Survival (`CANDIDATE` + `HOLD`)** | 10/12 | 11/12 |
+| **Negative Strict Rejection (`REJECT`)** | 2/3 | 2/3 |
+| **Negative Specificity (Non-`CANDIDATE`)** | 2/3 | 2/3 |
+| **Citation Validation Pass Rate** | 15/15 | 15/15 |
 
 ## Target-by-Target Breakdown
 
 | ID | Target | Label | Blind 7σ | SNR | Vet Status | Run 1 (Non-LLM) | Run 2 (LLM) | LLM Cit Valid | Agreement |
 | :--- | :--- | :--- | :---: | ---: | :--- | :--- | :--- | :---: | :---: |
 | `eval_01` | TOI-6692 b | positive | YES | 43.6 | `WARN` | `CANDIDATE_FOR_HUMAN_REVIEW` | `HOLD_NEED_DATA` | True | **DIFF** |
-| `eval_02` | TOI-4465 b | positive | YES | 83.1 | `WARN` | `CANDIDATE_FOR_HUMAN_REVIEW` | `CANDIDATE_FOR_HUMAN_REVIEW` | True | **MATCH** |
-| `eval_03` | TOI-5542 b | positive | YES | 55.7 | `WARN` | `CANDIDATE_FOR_HUMAN_REVIEW` | `HOLD_NEED_DATA` | True | **DIFF** |
+| `eval_02` | TOI-4465 b | positive | YES | 83.1 | `WARN` | `CANDIDATE_FOR_HUMAN_REVIEW` | `HOLD_NEED_DATA` | True | **DIFF** |
+| `eval_03` | TOI-5542 b | positive | YES | 55.7 | `FAIL` | `REJECT` | `REJECT` | True | **MATCH** |
 | `eval_04` | TOI-2447 b | positive | YES | 105.0 | `WARN` | `CANDIDATE_FOR_HUMAN_REVIEW` | `CANDIDATE_FOR_HUMAN_REVIEW` | True | **MATCH** |
 | `eval_05` | TOI-4633 c | positive | YES | 13.9 | `WARN` | `CANDIDATE_FOR_HUMAN_REVIEW` | `HOLD_NEED_DATA` | True | **DIFF** |
 | `eval_06` | TIC 241249530 b | positive | YES | 29.6 | `WARN` | `HOLD_NEED_DATA` | `HOLD_NEED_DATA` | True | **MATCH** |
 | `eval_07` | HD 80606 b | positive | YES | 54.0 | `WARN` | `REJECT` | `HOLD_NEED_DATA` | True | **DIFF** |
-| `eval_08` | TOI-813 b | positive | YES | 19.8 | `WARN` | `CANDIDATE_FOR_HUMAN_REVIEW` | `CANDIDATE_FOR_HUMAN_REVIEW` | True | **MATCH** |
-| `eval_09` | HD 114082 b | positive | YES | 37.6 | `WARN` | `CANDIDATE_FOR_HUMAN_REVIEW` | `CANDIDATE_FOR_HUMAN_REVIEW` | True | **MATCH** |
-| `eval_10` | HIP 9618 c | positive | YES | 22.6 | `WARN` | `CANDIDATE_FOR_HUMAN_REVIEW` | `HOLD_NEED_DATA` | True | **DIFF** |
+| `eval_08` | TOI-813 b | positive | YES | 19.8 | `WARN` | `CANDIDATE_FOR_HUMAN_REVIEW` | `HOLD_NEED_DATA` | True | **DIFF** |
+| `eval_09` | HD 114082 b | positive | YES | 37.6 | `WARN` | `CANDIDATE_FOR_HUMAN_REVIEW` | `HOLD_NEED_DATA` | True | **DIFF** |
+| `eval_10` | HIP 9618 c | positive | YES | 22.6 | `WARN` | `HOLD_NEED_DATA` | `HOLD_NEED_DATA` | True | **MATCH** |
 | `eval_11` | TOI-5678 b | positive | YES | 12.0 | `WARN` | `CANDIDATE_FOR_HUMAN_REVIEW` | `HOLD_NEED_DATA` | True | **DIFF** |
-| `eval_12` | HD 22946 d | positive | YES | 13.9 | `WARN` | `CANDIDATE_FOR_HUMAN_REVIEW` | `HOLD_NEED_DATA` | True | **DIFF** |
+| `eval_12` | HD 22946 d | positive | YES | 13.9 | `WARN` | `HOLD_NEED_DATA` | `HOLD_NEED_DATA` | True | **MATCH** |
 | `eval_13` | TOI-2490 b (BD) | negative | YES | 59.5 | `WARN` | `CANDIDATE_FOR_HUMAN_REVIEW` | `CANDIDATE_FOR_HUMAN_REVIEW` | True | **MATCH** |
-| `eval_14` | TIC 231005575 (LMEB) | negative | NO | — | `FAIL` | `REJECT` | `REJECT` | True | **MATCH** |
-| `eval_15` | TOI-222 (LMEB) | negative | NO | — | `WARN` | `N/A` | `MISSING` | False | **DIFF** |
+| `eval_14` | TIC 231005575 (LMEB) | negative | YES | 79.8 | `FAIL` | `REJECT` | `REJECT` | True | **MATCH** |
+| `eval_15` | TOI-222 (LMEB) | negative | 5σ | 5.3 | `FAIL` | `REJECT` | `REJECT` | True | **MATCH** |

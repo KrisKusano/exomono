@@ -155,6 +155,48 @@ class FppTest(absltest.TestCase):
         self.assertEqual(res_wide_comp.status, "WARN")
         self.assertLess(res_wide_comp.metrics["nfpp_p50"], 0.10)
 
+        # 7. EBx2P must NOT be suppressed when phase 0.5 is quiet (secondary_snr < 3.0)
+        #    and must NOT be boosted when a phase-0.5 secondary is detected.
+        probs_quiet = fpp._scenario_probs_for_period(
+            period_days=100.0,
+            observed_depth_ppm=30000.0,
+            duration_hours=10.0,
+            impact_parameter_b=0.3,
+            rho_star_cgs=RHO_SUN_CGS,
+            host_radius_rsun=1.0,
+            target_tmag=10.0,
+            blend_assessments=[],
+            dilution_factor=1.0,
+            secondary_snr=1.0,
+            secondary_status="PASS",
+            v_shaped=False,
+            has_high_res_imaging=False,
+            contrast_curve_sep_arcsec=None,
+            contrast_curve_dmag=None,
+            centroid_offset_sigma=0.5,
+            rp_rjup=1.7,
+        )
+        probs_sec = fpp._scenario_probs_for_period(
+            period_days=100.0,
+            observed_depth_ppm=30000.0,
+            duration_hours=10.0,
+            impact_parameter_b=0.3,
+            rho_star_cgs=RHO_SUN_CGS,
+            host_radius_rsun=1.0,
+            target_tmag=10.0,
+            blend_assessments=[],
+            dilution_factor=1.0,
+            secondary_snr=8.0,
+            secondary_status="FAIL",
+            v_shaped=False,
+            has_high_res_imaging=False,
+            contrast_curve_sep_arcsec=None,
+            contrast_curve_dmag=None,
+            centroid_offset_sigma=0.5,
+            rp_rjup=1.7,
+        )
+        self.assertGreater(probs_quiet["EBx2P"], probs_sec["EBx2P"])
+
 
 if __name__ == "__main__":
     absltest.main()

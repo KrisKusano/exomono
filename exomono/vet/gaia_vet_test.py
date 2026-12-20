@@ -238,7 +238,19 @@ class GaiaVetTest(absltest.TestCase):
         self.assertEqual(res_noise.status, "PASS")
         self.assertEqual(res_noise.metrics["min_implied_mass_mjup"], 0.0)
 
-        # Genuine SB1 binary (25 km/s scatter at G_RVS=12.5) must still FAIL.
+        # Genuine SB1 binary just above 2.5x floor (7.5 km/s at G_RVS=13.0, floor~2.65)
+        # must subtract 1-sigma variance (~7.0 km/s), not 2.5-sigma (~3.5 km/s).
+        res_mid_sb1 = gaia_vet.check_gaia_epoch_rv(
+            epoch_rv=None,
+            period_posterior=post,
+            host_mass_msun=1.0,
+            rv_scatter_kms=7.5,
+            grvs_mag=13.0,
+        )
+        self.assertEqual(res_mid_sb1.status, "FAIL")
+        self.assertGreater(res_mid_sb1.metrics["excess_scatter_kms"], 6.5)
+
+        # High-scatter SB1 binary (25 km/s at G_RVS=12.5) must still FAIL.
         res_sb1 = gaia_vet.check_gaia_epoch_rv(
             epoch_rv=None,
             period_posterior=post,

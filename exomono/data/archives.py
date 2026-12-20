@@ -252,9 +252,17 @@ class ArchiveClient:
                 payload = resp.json()
                 cols = [c["name"] for c in payload.get("metadata", [])]
                 return [dict(zip(cols, row)) for row in payload.get("data", [])]
-            except Exception as exc:  # pylint: disable=broad-except
+            except httpx.HTTPStatusError as exc:
+                last_exc = exc
+                if exc.response.status_code == 404:
+                    self._failed_simbad_urls.add(url)
+                logging.warning("SIMBAD TAP query failed on %s: %s", url, exc)
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
                 last_exc = exc
                 self._failed_simbad_urls.add(url)
+                logging.warning("SIMBAD TAP transport error on %s: %s", url, exc)
+            except Exception as exc:  # pylint: disable=broad-except
+                last_exc = exc
                 logging.warning("SIMBAD TAP query failed on %s: %s", url, exc)
         if last_exc is None:
             raise RuntimeError("All SIMBAD TAP endpoints previously failed in this session.")
@@ -326,6 +334,8 @@ class ArchiveClient:
             )
             if self._vizier_tap_unreachable:
                 break
+            caller_read_t = getattr(self._http.timeout, "read", None)
+            tap_timeout = min(float(caller_read_t), 6.0) if caller_read_t is not None else 6.0
             try:
                 resp = self._http.post(
                     VIZIER_TAP_URL,
@@ -335,7 +345,7 @@ class ArchiveClient:
                         "FORMAT": "json",
                         "QUERY": adql,
                     },
-                    timeout=6.0,
+                    timeout=tap_timeout,
                 )
                 resp.raise_for_status()
                 payload = resp.json()
@@ -346,10 +356,14 @@ class ArchiveClient:
                 if exc.response.status_code in (400, 404):
                     continue
                 break
-            except Exception as exc:  # pylint: disable=broad-except
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
                 last_exc = exc
                 self._vizier_tap_unreachable = True
                 logging.warning("VizieR TAP failed on %s (%s): %s (switching to ASU fallback)", catalog_id, ra_col, exc)
+                break
+            except Exception as exc:  # pylint: disable=broad-except
+                last_exc = exc
+                logging.warning("VizieR TAP failed on %s (%s): %s", catalog_id, ra_col, exc)
                 break
 
         # Fallback: VizieR Harvard ASU TSV cone search (handles CDS TAP outages).
