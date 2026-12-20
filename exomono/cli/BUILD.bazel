@@ -214,3 +214,35 @@ py_test(
         "@pypi//absl_py",
     ],
 )
+
+py_library(
+    name = "triage_survivors_lib",
+    srcs = ["triage_survivors.py"],
+    deps = [
+        ":init",
+        "//exomono/agent:protocol",
+        "//exomono/storage:db",
+        "@pypi//absl_py",
+    ],
+)
+
+py_binary(
+    name = "triage_survivors",
+    srcs = ["triage_survivors.py"],
+    deps = [":triage_survivors_lib"],
+)
+
+py_test(
+    name = "triage_survivors_test",
+    size = "small",
+    srcs = ["triage_survivors_test.py"],
+    deps = [
+        ":triage_survivors_lib",
+        "//exomono:constants",
+        "//exomono/agent:protocol",
+        "//exomono/campaigns:pipeline_steps",
+        "//exomono/vet:schema",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)

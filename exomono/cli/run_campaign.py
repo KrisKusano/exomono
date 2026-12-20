@@ -47,6 +47,16 @@ _OFFLINE = flags.DEFINE_boolean(
     False,
     "Skip live network queries (use synthetic engineering curves / empty target sets).",
 )
+_RESUME = flags.DEFINE_boolean(
+    "resume",
+    False,
+    "Resume from campaign checkpoint files, skipping already-completed targets.",
+)
+_FAST_PREFILTER = flags.DEFINE_boolean(
+    "fast_prefilter",
+    True,
+    "Run zero-network kill-switches before heavy TPF / Gaia DataLink telemetry.",
+)
 
 
 def execute_campaigns(
@@ -59,6 +69,8 @@ def execute_campaigns(
     eng_durations_hours: tuple[float, ...] = (4.0, 8.0, 16.0, 24.0, 36.0, 48.0),
     eng_depths_ppm: tuple[float, ...] = (500.0, 1500.0, 4000.0, 10000.0, 15000.0),
     offline: bool = False,
+    resume: bool = False,
+    fast_prefilter: bool = True,
 ) -> dict[str, Any]:
     """Execute selected pilot campaign(s) and persist unified summary artifacts."""
     out_dir = Path(output_dir)
@@ -85,6 +97,8 @@ def execute_campaigns(
             max_targets=max_targets,
             n_mc_samples=mc_samples,
             offline=offline,
+            resume=resume,
+            fast_prefilter=fast_prefilter,
         )
         results["pilot_a"] = {
             "n_orbits_queried": rep_a.n_orbits_queried,
@@ -202,6 +216,8 @@ def execute_campaigns(
             cfg=cfg,
             max_targets=max_targets,
             offline=offline,
+            resume=resume,
+            fast_prefilter=fast_prefilter,
         )
         results["pilot_c"] = {
             "discovered_accel_tables": rep_c.discovered_accel_tables,
@@ -231,6 +247,8 @@ def main(argv: list[str]) -> None:
         mc_samples=int(_MC_SAMPLES.value),
         eng_trials_per_cell=int(_ENG_TRIALS.value),
         offline=bool(_OFFLINE.value),
+        resume=bool(_RESUME.value),
+        fast_prefilter=bool(_FAST_PREFILTER.value),
     )
     if cfg.output_format == "json":
         print(json.dumps(res, indent=2))

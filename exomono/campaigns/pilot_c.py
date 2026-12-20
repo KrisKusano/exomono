@@ -15,10 +15,12 @@ from exomono import config
 from exomono.agent.protocol import build_skeptic_packet
 from exomono.agent.skeptic import run_skeptic_review
 from exomono.campaigns.pipeline_steps import (
+    CampaignCheckpoint,
     build_chromaticity_and_packet_summaries,
     gather_candidate_telemetry,
     persist_vetting_results_for_candidate,
     render_candidate_dossier_bundle,
+    run_fast_prefilter_checks,
     run_vetting_gauntlet_for_candidate,
 )
 from exomono.data import gaia_dr4, tess
@@ -210,12 +212,20 @@ def run_pilot_c_sweep(
     sector_predictor: Callable[[float, float], list[tess.TessSectorVisibility]] | None = None,
     lc_fetcher: Callable[[int, Sequence[int] | None], list[tess.TessLightCurveData]] | None = None,
     offline: bool = False,
+    resume: bool = False,
+    fast_prefilter: bool = True,
 ) -> PilotCReport:
     """Execute Mode C (Gaia DR4 Acceleration / HGCA) multi-sector TESS sweep."""
     cfg = cfg or config.PipelineConfig()
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     dossier_dir = out_dir / "pilot_c_dossiers"
+    checkpoint = CampaignCheckpoint(
+        out_dir / "pilot_c_checkpoint.json",
+        out_dir / "pilot_c_survivor_packets.json",
+    )
+    if resume:
+        checkpoint.load()
     warnings: list[str] = []
     discovered: list[str] = []
 
@@ -226,9 +236,9 @@ def run_pilot_c_sweep(
             max_bytes=int(cfg.cache_max_gb * 1024**3),
         )
         own_g = gaia_client is None and not offline
-        g_cli = gaia_client or (gaia_dr4.GaiaDR4Client(cache=cache, timeout_sec=20.0) if not offline else None)
+        g_cli = gaia_client or (gaia_dr4.GaiaDR4Client(cache=cache, timeout_sec=12.0) if not offline else None)
         own_a = archive_client is None and not offline
-        a_cli = archive_client or (ArchiveClient(timeout_sec=5.0) if own_a else None)
+        a_cli = archive_client or (ArchiveClient(timeout_sec=15.0) if own_a else None)
         t_cli = tess.TessClient(cache=cache) if lc_fetcher is None else None
 
         try:
@@ -280,8 +290,11 @@ def run_pilot_c_sweep(
             hits: list[PilotCHitResult] = []
             triage_entries: list[tuple[DossierData, str]] = []
 
-            for cand in ranked:
+            n_prefiltered = 0
+            for idx_c, cand in enumerate(ranked, 1):
                 if cand.tic_id is None:
+                    continue
+                if resume and checkpoint.is_done(str(cand.source_id)):
                     continue
                 vis_c = vis_by_source.get(cand.source_id, [])
                 vis_by_sec = {v.sector: v for v in vis_c}
@@ -352,6 +365,66 @@ def run_pilot_c_sweep(
                             break
                         target_hits_vetted += 1
                         cid = f"modec_tic{cand.tic_id}_s{lc.sector}_t{hit.t0_btjd:.2f}"
+                        med_f = float(np.nanmedian(f_good))
+                        fe_norm = (fe_good / med_f) if med_f > 0 else fe_good
+
+                        if fast_prefilter:
+                            pre_checks, pre_status = run_fast_prefilter_checks(
+                                tic_id=cand.tic_id,
+                                t0_btjd=hit.t0_btjd,
+                                duration_hours=hit.duration_hours,
+                                depth_ppm=hit.depth_ppm,
+                                sector=lc.sector,
+                                time_btjd=det.time_btjd,
+                                flux=det.detrended_flux,
+                                flux_err=fe_norm,
+                                quality=q_good,
+                                sap_bkg=sap_bkg_g,
+                                pos_corr1=pos1_g,
+                                pos_corr2=pos2_g,
+                                camera=cam_id,
+                                ccd=ccd_id,
+                                cfg=cfg,
+                            )
+                            if pre_status == "FAIL":
+                                n_prefiltered += 1
+                                persist_vetting_results_for_candidate(
+                                    store=store,
+                                    candidate_id=cid,
+                                    tic_id=cand.tic_id,
+                                    t0_btjd=hit.t0_btjd,
+                                    duration_hours=hit.duration_hours,
+                                    depth_ppm=hit.depth_ppm,
+                                    sector=lc.sector,
+                                    results=pre_checks,
+                                    ra_deg=cand.ra_deg,
+                                    dec_deg=cand.dec_deg,
+                                    gaia_source_id=cand.source_id,
+                                    run_id="pilot_c",
+                                    discovery_mode="mode_c_accel",
+                                    config_hash=cfg.config_hash(),
+                                    snr=hit.snr_red,
+                                )
+                                hits.append(
+                                    PilotCHitResult(
+                                        candidate_id=cid,
+                                        source_id=cand.source_id,
+                                        tic_id=cand.tic_id,
+                                        sector=lc.sector,
+                                        accel_significance=cand.accel_significance,
+                                        hgca_chi2=cand.hgca_chi2,
+                                        priority_score=cand.priority_score,
+                                        t0_btjd=hit.t0_btjd,
+                                        duration_hours=hit.duration_hours,
+                                        depth_ppm=hit.depth_ppm,
+                                        snr_red=hit.snr_red,
+                                        aggregate_vetting_status="FAIL",
+                                        skeptic_disposition="REJECT",
+                                        dossier_html_path=None,
+                                    )
+                                )
+                                continue
+
                         telemetry = gather_candidate_telemetry(
                             tic_id=cand.tic_id,
                             ra_deg=cand.ra_deg,
@@ -368,8 +441,6 @@ def run_pilot_c_sweep(
                             offline=offline,
                         )
                         warnings.extend(telemetry.warnings)
-                        med_f = float(np.nanmedian(f_good))
-                        fe_norm = (fe_good / med_f) if med_f > 0 else fe_good
                         vet_results, post = run_vetting_gauntlet_for_candidate(
                             tic_id=cand.tic_id,
                             t0_btjd=hit.t0_btjd,
@@ -461,6 +532,8 @@ def run_pilot_c_sweep(
                             sector=lc.sector,
                             run_id="pilot_c",
                         )
+                        if agg != "FAIL":
+                            checkpoint.add_survivor_packet(pkt.model_dump(mode="json"))
                         dossier_obj = DossierData(
                             candidate_id=cid,
                             tic_id=cand.tic_id,
@@ -522,6 +595,18 @@ def run_pilot_c_sweep(
                             )
                         )
 
+                checkpoint.mark_done(str(cand.source_id))
+                if idx_c % 5 == 0:
+                    checkpoint.flush()
+                    if not offline:
+                        print(
+                            f"[Mode C {idx_c}/{len(ranked)}] lcs={n_lcs_scanned} "
+                            f"hits={len(hits)} prefiltered={n_prefiltered} "
+                            f"non_fail_survivors={len(checkpoint.survivor_packets)}",
+                            flush=True,
+                        )
+
+            checkpoint.flush()
             if triage_entries:
                 build_triage_index_html(triage_entries, dossier_dir / "index.html")
         finally:
