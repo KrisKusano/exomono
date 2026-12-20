@@ -494,6 +494,67 @@ class TessClient:
             results.append(lc_data)
         return results
 
+    def _fetch_tpf_direct_mast(
+        self,
+        tic_id: int,
+        sector: int,
+        cache_key: str,
+    ) -> tuple[bool, Path | None]:
+        """Try direct MAST CAOM lookup for SPOC `_tp.fits` (returns `(has_spoc, cached_path)`)."""
+        req = {
+            "service": "Mast.Caom.Filtered",
+            "format": "json",
+            "params": {
+                "columns": "obs_id,t_exptime,provenance_name,sequence_number,dataURL",
+                "filters": [
+                    {"paramName": "obs_collection", "values": ["TESS"]},
+                    {"paramName": "target_name", "values": [str(int(tic_id))]},
+                    {"paramName": "dataproduct_type", "values": ["timeseries"]},
+                ],
+            },
+            "pagesize": 500,
+            "page": 1,
+        }
+        own_http = self._http is None
+        cli = self._http or httpx.Client(timeout=self._mast_timeout_sec, follow_redirects=True)
+        try:
+            resp = cli.post(MAST_INVOKE_URL, data={"request": json.dumps(req)})
+            resp.raise_for_status()
+            rows = resp.json().get("data", [])
+            tp_candidates: list[tuple[int, str]] = []
+            for row in rows:
+                if str(row.get("provenance_name") or "").strip().upper() != "SPOC":
+                    continue
+                seq_val = row.get("sequence_number")
+                try:
+                    sec = int(seq_val) if seq_val is not None else _parse_sector_number(str(row.get("obs_id") or ""))
+                except (TypeError, ValueError):
+                    sec = _parse_sector_number(str(row.get("obs_id") or ""))
+                if sec != int(sector):
+                    continue
+                data_url = str(row.get("dataURL") or "").strip()
+                if data_url.endswith("_lc.fits"):
+                    tp_candidates.append((0, data_url[:-8] + "_tp.fits"))
+                elif data_url.endswith("-lc.fits"):
+                    tp_candidates.append((1, data_url[:-8] + "-tp.fits"))
+            if not tp_candidates:
+                return False, None
+            tp_candidates.sort(key=lambda x: x[0])
+            tp_uri = tp_candidates[0][1]
+            dl_resp = cli.get(MAST_DOWNLOAD_URL, params={"uri": tp_uri})
+            dl_resp.raise_for_status()
+            if self._cache is not None:
+                return True, self._cache.put_bytes(
+                    cache_key,
+                    f"tpf/tic_{tic_id}_s{sector:03d}.fits",
+                    dl_resp.content,
+                    tier=CacheTier.TIER2_LRU,
+                )
+            return True, None
+        finally:
+            if own_http:
+                cli.close()
+
     def fetch_tpf_path(
         self,
         tic_id: int,
@@ -510,13 +571,28 @@ class TessClient:
                 return cached
 
         eff_timeout = self._per_target_timeout_sec if timeout_sec is None else timeout_sec
+        skip_spoc_search = False
+        if self._prefer_direct_mast:
+            try:
+                has_spoc, cached_path = self._fetch_tpf_direct_mast(tic_id, sector, cache_key)
+                if has_spoc:
+                    return cached_path
+                skip_spoc_search = True
+            except Exception as exc:  # pylint: disable=broad-except
+                logging.warning(
+                    "Direct MAST TPF fetch failed for TIC %d S%d (%s); falling back to lightkurve.",
+                    tic_id,
+                    sector,
+                    exc,
+                )
 
         def _download_tpf():
-            search = lk.search_targetpixelfile(
-                f"TIC {tic_id}", mission="TESS", sector=sector
-            )
-            if len(search) > 0:
-                return search[0].download(quality_bitmask=0)
+            if not skip_spoc_search:
+                search = lk.search_targetpixelfile(
+                    f"TIC {tic_id}", mission="TESS", sector=sector
+                )
+                if len(search) > 0:
+                    return search[0].download(quality_bitmask=0)
             cut_search = lk.search_tesscut(f"TIC {tic_id}", sector=sector)
             if len(cut_search) > 0:
                 return cut_search[0].download(cutout_size=cutout_size)

@@ -67,7 +67,7 @@ class TessDataTest(absltest.TestCase):
 
         with ExoMonoDB(tmpdir / "test.db") as store:
             cm = TieredCacheManager(tmpdir / "cache", db=store)
-            cli = tess.TessClient(cache=cm)
+            cli = tess.TessClient(cache=cm, prefer_direct_mast=False)
             with mock.patch(
                 "lightkurve.search_targetpixelfile",
                 return_value=[mock.Mock(download=mock.Mock(return_value=_FakeTpf()))],
@@ -221,6 +221,50 @@ class TessDataTest(absltest.TestCase):
         ])
         self.assertEqual(downloaded_uris, ["mast:TESS/spoc/s14.fits", "mast:HLSP/tess-spoc/s15.fits"])
         self.assertEqual(lcs[0].quality, [0, 32])
+
+    def test_fetch_tpf_path_direct_mast(self):
+        from pathlib import Path
+        import httpx
+        from exomono.storage.cache_manager import TieredCacheManager
+        from exomono.storage.db import ExoMonoDB
+
+        tmpdir = Path(self.create_tempdir().full_path)
+        requested_uris: list[str] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/api/v0/invoke"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "obs_id": "tess_s0040",
+                                "t_exptime": 120.0,
+                                "provenance_name": "SPOC",
+                                "sequence_number": 40,
+                                "dataURL": "mast:TESS/product/tess-s0040-s_lc.fits",
+                            }
+                        ]
+                    },
+                )
+            if request.url.path.endswith("/api/v0.1/Download/file"):
+                requested_uris.append(request.url.params.get("uri", ""))
+                return httpx.Response(200, content=b"FAKE_FITS_TPF_BYTES")
+            return httpx.Response(404)
+
+        http_cli = httpx.Client(transport=httpx.MockTransport(_handler), follow_redirects=True)
+        try:
+            with ExoMonoDB(tmpdir / "test.db") as store:
+                cm = TieredCacheManager(tmpdir / "cache", db=store)
+                cli = tess.TessClient(cache=cm, prefer_direct_mast=True, http_client=http_cli)
+                p = cli.fetch_tpf_path(298663873, 40)
+        finally:
+            http_cli.close()
+
+        self.assertIsNotNone(p)
+        self.assertTrue(p.exists())
+        self.assertEqual(p.read_bytes(), b"FAKE_FITS_TPF_BYTES")
+        self.assertEqual(requested_uris, ["mast:TESS/product/tess-s0040-s_tp.fits"])
 
 
 if __name__ == "__main__":
