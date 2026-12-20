@@ -414,6 +414,10 @@ class TessClient:
                     use_cache=use_cache,
                     deduplicate_per_sector=deduplicate_per_sector,
                 )
+            except httpx.TimeoutException as exc:
+                raise TimeoutError(
+                    f"Direct MAST CAOM fetch timed out for TIC {tic_id} ({exc})."
+                ) from exc
             except Exception as exc:  # pylint: disable=broad-except
                 logging.warning(
                     "Direct MAST CAOM fetch failed for TIC %d (%s); falling back to lightkurve.",
@@ -578,6 +582,14 @@ class TessClient:
                 if has_spoc:
                     return cached_path
                 skip_spoc_search = True
+            except httpx.TimeoutException as exc:
+                logging.warning(
+                    "Direct MAST TPF fetch timed out for TIC %d S%d (%s); skipping SPOC lightkurve fallback.",
+                    tic_id,
+                    sector,
+                    exc,
+                )
+                return None
             except Exception as exc:  # pylint: disable=broad-except
                 logging.warning(
                     "Direct MAST TPF fetch failed for TIC %d S%d (%s); falling back to lightkurve.",
