@@ -65,6 +65,8 @@ class SkepticBenchmarkReport(BaseModel):
     fp: int
     sensitivity: float
     sensitivity_ci95: tuple[float, float]
+    positive_survival_rate: float = 0.0
+    positive_false_rejections: int = 0
     specificity: float
     specificity_ci95: tuple[float, float]
     inter_run_exact_agreement: float
@@ -486,6 +488,8 @@ def run_skeptic_benchmark(
     backends = [factory(r) for r in range(n_runs_per_case)]
 
     tp = fn = tn = fp = 0
+    pos_survived = 0
+    pos_false_rejects = 0
     exact_agree_count = 0
     total_verdicts = 0
     valid_citations_count = 0
@@ -527,6 +531,10 @@ def run_skeptic_benchmark(
                 tp += 1
             else:
                 fn += 1
+            if majority != "REJECT":
+                pos_survived += 1
+            else:
+                pos_false_rejects += 1
         else:
             if predicted_pos:
                 fp += 1
@@ -550,6 +558,7 @@ def run_skeptic_benchmark(
     n_pos = tp + fn
     n_neg = tn + fp
     sens = tp / n_pos if n_pos > 0 else 0.0
+    pos_surv_rate = pos_survived / n_pos if n_pos > 0 else 0.0
     spec = tn / n_neg if n_neg > 0 else 0.0
 
     return SkepticBenchmarkReport(
@@ -567,6 +576,8 @@ def run_skeptic_benchmark(
         fp=fp,
         sensitivity=float(sens),
         sensitivity_ci95=wilson_score_interval(tp, n_pos),
+        positive_survival_rate=float(pos_surv_rate),
+        positive_false_rejections=pos_false_rejects,
         specificity=float(spec),
         specificity_ci95=wilson_score_interval(tn, n_neg),
         inter_run_exact_agreement=float(exact_agree_count / max(len(suite), 1)),
@@ -604,6 +615,7 @@ def write_benchmark_report(
         "| Metric | Value | 95% Wilson CI / Target |",
         "| :--- | ---: | :--- |",
         f"| **Sensitivity (TPR)** | {report.sensitivity:.4f} ({report.tp}/{report.n_positive}) | [{report.sensitivity_ci95[0]:.4f}, {report.sensitivity_ci95[1]:.4f}] |",
+        f"| **Positive Non-Rejection Survival** | {report.positive_survival_rate:.4f} ({report.n_positive - report.positive_false_rejections}/{report.n_positive}) | `false_rejections={report.positive_false_rejections}` |",
         f"| **Specificity (TNR)** | {report.specificity:.4f} ({report.tn}/{report.n_negative}) | [{report.specificity_ci95[0]:.4f}, {report.specificity_ci95[1]:.4f}] |",
         f"| **Inter-Run Exact Agreement** | {report.inter_run_exact_agreement:.4f} | `>= 3` runs/case |",
         f"| **Fleiss' Kappa** | {report.fleiss_kappa:.4f} | Multi-rater reliability |",
