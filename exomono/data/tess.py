@@ -247,18 +247,28 @@ def _configure_mast_timeouts(timeout_sec: float = DEFAULT_MAST_TIMEOUT_SEC) -> N
 
 
 def _run_with_timeout(fn: Callable[[], _T], timeout_sec: float | None, label: str) -> _T:
-    """Execute `fn()` under a hard wall-clock timeout guard without blocking on hung threads."""
+    """Execute `fn()` under a hard wall-clock timeout guard using a daemon thread."""
     if timeout_sec is None or timeout_sec <= 0.0:
         return fn()
-    pool = futures.ThreadPoolExecutor(max_workers=1)
-    fut = pool.submit(fn)
-    try:
-        return fut.result(timeout=float(timeout_sec))
-    except futures.TimeoutError as exc:
-        fut.cancel()
-        raise TimeoutError(f"{label} exceeded {timeout_sec:.1f}s timeout guard.") from exc
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
+    import threading
+
+    result_box: list[_T] = []
+    exc_box: list[BaseException] = []
+
+    def _target() -> None:
+        try:
+            result_box.append(fn())
+        except BaseException as exc:  # pylint: disable=broad-except
+            exc_box.append(exc)
+
+    t = threading.Thread(target=_target, daemon=True)
+    t.start()
+    t.join(timeout=float(timeout_sec))
+    if t.is_alive():
+        raise TimeoutError(f"{label} exceeded {timeout_sec:.1f}s timeout guard.")
+    if exc_box:
+        raise exc_box[0]
+    return result_box[0]
 
 
 class TessClient:
