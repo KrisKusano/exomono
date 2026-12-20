@@ -348,6 +348,36 @@ class PhysicsVetTest(absltest.TestCase):
         self.assertEqual(res_asym.status, "WARN")
         self.assertGreater(res_asym.metrics["asymmetry_sigma"], 4.0)
 
+    def test_secondary_eclipse_downgrades_shallow_multiplanet_dip_to_warn(self):
+        t = np.arange(1760.0, 1787.0, 1.0 / 48.0)
+        f = np.ones_like(t)
+        # Shallow primary (1000 ppm) at t=1774.0 + another shallow planet transit (1000 ppm) at t=1767.5
+        f[np.abs(t - 1774.0) <= 0.12] -= 1000e-6
+        f[np.abs(t - 1767.5) <= 0.12] -= 1000e-6
+        fe = np.full_like(t, 1e-4)
+        post, _ = physics.compute_period_posterior(
+            t14_hours=5.5,
+            t14_err_hours=0.5,
+            depth_ppm=1000.0,
+            k=0.032,
+            b_est=0.3,
+            rho_star_cgs=RHO_SUN_CGS,
+            rho_star_err_cgs=0.1 * RHO_SUN_CGS,
+            observed_times_btjd=t,
+            t0_btjd=1774.0,
+        )
+        res = physics.check_secondary_eclipse(
+            time_btjd=t,
+            flux=f,
+            t0_btjd=1774.0,
+            t14_hours=5.5,
+            primary_depth_ppm=1000.0,
+            period_posterior=post,
+            flux_err=fe,
+        )
+        self.assertEqual(res.status, "WARN")
+        self.assertIn("multi-planet", res.explanation)
+
 
 if __name__ == "__main__":
     absltest.main()

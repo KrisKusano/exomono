@@ -37,6 +37,8 @@ class CandidateTelemetry(BaseModel):
     """Multi-modal host, Gaia DR4, neighbor, and TPF telemetry for one candidate."""
 
     tic_id: int
+    ra_deg: float = 0.0
+    dec_deg: float = 0.0
     gaia_source_id: int | None = None
     tmag: float = 10.0
     host_radius_rsun: float = 1.0
@@ -215,6 +217,8 @@ def fetch_host_stellar_params(
     warnings: list[str] = []
     out: dict[str, Any] = {
         "tic_id": int(tic_id),
+        "ra_deg": float(ra_deg),
+        "dec_deg": float(dec_deg),
         "gaia_source_id": gaia_source_id,
         "tmag": float(default_tmag),
         "host_radius_rsun": float(default_radius_rsun),
@@ -231,19 +235,37 @@ def fetch_host_stellar_params(
 
     owns_http = http_client is None
     h_cli = http_client or httpx.Client(timeout=12.0)
+    missing_coords = abs(float(ra_deg)) < 1e-6 and abs(float(dec_deg)) < 1e-6
     try:
-        req = {
-            "service": "Mast.Catalogs.Tic.Cone",
-            "params": {"ra": float(ra_deg), "dec": float(dec_deg), "radius": 10.0 / 3600.0},
-            "format": "json",
-            "pagesize": 15,
-            "page": 1,
-        }
+        if missing_coords:
+            req = {
+                "service": "Mast.Catalogs.Filtered.Tic",
+                "params": {
+                    "columns": "*",
+                    "filters": [{"paramName": "ID", "values": [str(int(tic_id))]}],
+                },
+                "format": "json",
+                "pagesize": 5,
+                "page": 1,
+            }
+        else:
+            req = {
+                "service": "Mast.Catalogs.Tic.Cone",
+                "params": {"ra": float(ra_deg), "dec": float(dec_deg), "radius": 10.0 / 3600.0},
+                "format": "json",
+                "pagesize": 15,
+                "page": 1,
+            }
         resp = h_cli.post(MAST_INVOKE_URL, data={"request": json.dumps(req)})
         resp.raise_for_status()
         rows = resp.json().get("data", [])
         match = next((r for r in rows if str(r.get("ID")) == str(tic_id)), rows[0] if rows else None)
         if match is not None:
+            if missing_coords:
+                if (v := _opt_float(match.get("ra"))) is not None:
+                    out["ra_deg"] = v
+                if (v := _opt_float(match.get("dec"))) is not None:
+                    out["dec_deg"] = v
             if (v := _opt_float(match.get("Tmag"))) is not None:
                 out["tmag"] = v
             if (v := _opt_float(match.get("rad"))) is not None and v > 0.0:
@@ -288,10 +310,12 @@ def fetch_host_stellar_params(
                 )
             else:
                 rad_deg = 4.0 / 3600.0
+                q_ra = float(out["ra_deg"])
+                q_dec = float(out["dec_deg"])
                 adql = (
                     f"SELECT TOP 1 {g_cols} FROM gaiadr4.gaia_source "
                     f"WHERE 1=CONTAINS(POINT('ICRS', ra, dec), "
-                    f"CIRCLE('ICRS', {ra_deg:.7f}, {dec_deg:.7f}, {rad_deg:.6f}))"
+                    f"CIRCLE('ICRS', {q_ra:.7f}, {q_dec:.7f}, {rad_deg:.6f}))"
                 )
             g_rows = gaia_client.query_adql(adql)
             if g_rows:
@@ -376,8 +400,28 @@ def read_tpf_cube_and_wcs(
     wcs_obj = getattr(tpf, "wcs", None)
     if wcs_obj is not None:
         try:
-            c_pix, r_pix = wcs_obj.world_to_pixel_values(float(ra_deg), float(dec_deg))
-            if math.isfinite(float(c_pix)) and math.isfinite(float(r_pix)):
+            use_ra, use_dec = float(ra_deg), float(dec_deg)
+            c_pix, r_pix = wcs_obj.world_to_pixel_values(use_ra, use_dec)
+            in_bounds = (
+                math.isfinite(float(c_pix))
+                and math.isfinite(float(r_pix))
+                and (-2.0 <= float(c_pix) <= float(n_cols) + 1.0)
+                and (-2.0 <= float(r_pix) <= float(n_rows) + 1.0)
+            )
+            if not in_bounds:
+                tpf_ra = getattr(tpf, "ra", None)
+                tpf_dec = getattr(tpf, "dec", None)
+                if tpf_ra is not None and tpf_dec is not None:
+                    c2, r2 = wcs_obj.world_to_pixel_values(float(tpf_ra), float(tpf_dec))
+                    if (
+                        math.isfinite(float(c2))
+                        and math.isfinite(float(r2))
+                        and (-2.0 <= float(c2) <= float(n_cols) + 1.0)
+                        and (-2.0 <= float(r2) <= float(n_rows) + 1.0)
+                    ):
+                        c_pix, r_pix = c2, r2
+                        in_bounds = True
+            if in_bounds:
                 t_col = float(c_pix)
                 t_row = float(r_pix)
             offs: list[tuple[float, float]] = []
@@ -473,6 +517,8 @@ def gather_candidate_telemetry(
             "rv_scatter_kms": None,
         }
 
+    eff_ra = float(host_params.get("ra_deg", ra_deg))
+    eff_dec = float(host_params.get("dec_deg", dec_deg))
     eff_tmag = float(host_params["tmag"])
     eff_gid = host_params["gaia_source_id"]
     cone = (
@@ -490,8 +536,8 @@ def gather_candidate_telemetry(
         try:
             obs_epoch_jy = 2018.5 + max(float(t0_btjd) - 1325.0, 0.0) / 365.25
             neighbors = gaia_client.query_neighbors(
-                ra_deg=ra_deg,
-                dec_deg=dec_deg,
+                ra_deg=eff_ra,
+                dec_deg=eff_dec,
                 radius_arcsec=cone,
                 target_gmag=eff_tmag,
                 max_delta_mag=adaptive_blend_delta_mag(max(depth_ppm, 50.0)),
@@ -528,7 +574,7 @@ def gather_candidate_telemetry(
             tpf_path = tess_client.fetch_tpf_path(tic_id=tic_id, sector=sector)
             if tpf_path is not None:
                 tpf_cube, tpf_time, tpf_qual, target_col, target_row, nb_offsets = read_tpf_cube_and_wcs(
-                    tpf_path, ra_deg=ra_deg, dec_deg=dec_deg, neighbors=neighbors
+                    tpf_path, ra_deg=eff_ra, dec_deg=eff_dec, neighbors=neighbors
                 )
                 diff_img = compute_tpf_diff_image(
                     tpf_cube, tpf_time, t0_btjd=t0_btjd, duration_hours=duration_hours, quality=tpf_qual
@@ -537,7 +583,7 @@ def gather_candidate_telemetry(
             warnings.append(f"TPF DIA fetch/parse failed for TIC {tic_id} S{sector}: {exc}")
 
     if nb_offsets is None and neighbors:
-        nb_offsets = _tangent_neighbor_offsets(ra_deg, dec_deg, neighbors)
+        nb_offsets = _tangent_neighbor_offsets(eff_ra, eff_dec, neighbors)
 
     host_summary: dict[str, MetricValue] = {
         "tmag": float(host_params["tmag"]),
@@ -553,6 +599,8 @@ def gather_candidate_telemetry(
 
     return CandidateTelemetry(
         tic_id=tic_id,
+        ra_deg=eff_ra,
+        dec_deg=eff_dec,
         gaia_source_id=eff_gid,
         tmag=float(host_params["tmag"]),
         host_radius_rsun=float(host_params["host_radius_rsun"]),
@@ -853,6 +901,11 @@ def run_vetting_gauntlet_for_candidate(
         )
 
     sec_snr = r_sec.metrics.get("max_secondary_snr")
+    # Do not leak an unreliable/guarded (non-FAIL) >= 3-sigma centroid offset into FPP,
+    # where >= 3.0 sigma exponentially crushes target likelihood and blows up NFPP.
+    eff_centroid_sigma = centroid_sigma
+    if eff_centroid_sigma is not None and eff_centroid_sigma >= 3.0 and r_dia.status != "FAIL":
+        eff_centroid_sigma = None
     results.append(
         fpp.compute_period_marginalized_fpp(
             observed_depth_ppm=depth_ppm,
@@ -867,9 +920,10 @@ def run_vetting_gauntlet_for_candidate(
             blend_assessments=blend_assessments,
             dilution_factor=dilution_factor,
             secondary_snr=float(sec_snr) if sec_snr is not None else None,
+            secondary_status=r_sec.status,
             v_shaped=v_shaped,
             has_high_res_imaging=has_high_res_imaging,
-            centroid_offset_sigma=centroid_sigma,
+            centroid_offset_sigma=eff_centroid_sigma,
             rp_rjup=rp_fit,
         )
     )

@@ -65,6 +65,7 @@ def _scenario_probs_for_period(
     blend_assessments: Sequence[BlendNeighborAssessment],
     dilution_factor: float,
     secondary_snr: float | None,
+    secondary_status: CheckStatus | None,
     v_shaped: bool,
     has_high_res_imaging: bool,
     contrast_curve_sep_arcsec: Sequence[float] | None,
@@ -109,18 +110,22 @@ def _scenario_probs_for_period(
         eb_unblended_depth_lik = 1.0
 
     # Secondary eclipse discriminator (aligned with physics.check_secondary_eclipse:
-    # SNR >= 6.0 = strong EB kill; 4.0 <= SNR < 6.0 = mild WARN tension).
-    if secondary_snr is not None and secondary_snr >= 6.0:
+    # SNR >= 6.0 with FAIL = strong EB kill; downgraded WARN or 4.0 <= SNR < 6.0 = mild WARN tension).
+    if secondary_snr is not None and secondary_snr >= 6.0 and secondary_status != "WARN":
         eb_sec_lik = 5.0 * math.exp(0.3 * min(secondary_snr - 6.0, 10.0))
+        ebx2p_sec_lik = 0.20  # detected phase-0.5 secondary disfavors equal-mass 2P binary
         planet_sec_lik = 0.05
     elif secondary_snr is not None and secondary_snr >= 4.0:
         eb_sec_lik = 1.5
+        ebx2p_sec_lik = 0.85
         planet_sec_lik = 0.55
     elif secondary_snr is not None and secondary_snr < 3.0:
         eb_sec_lik = 0.25  # non-equal stellar EB suppressed when quiet secondary covered
+        ebx2p_sec_lik = 1.0  # equal-mass 2P EB has no phase-0.5 secondary!
         planet_sec_lik = 1.0
     else:
         eb_sec_lik = 0.65
+        ebx2p_sec_lik = 1.0
         planet_sec_lik = 1.0
 
     # High-resolution imaging suppression of unresolved bound/background companions
@@ -149,39 +154,38 @@ def _scenario_probs_for_period(
     # Centroid offset factor: small offset suppresses resolved neighbors; large offset boosts NTP/NEB
     if centroid_offset_sigma is not None and centroid_offset_sigma >= 3.0:
         target_cent_lik = math.exp(-0.5 * (centroid_offset_sigma - 2.0) ** 2)
-        neighbor_cent_boost = 4.0
+        neighbor_cent_boost = 6.0
     elif centroid_offset_sigma is not None and centroid_offset_sigma <= 1.5:
         target_cent_lik = 1.0
-        neighbor_cent_boost = 0.20
+        neighbor_cent_boost = 0.15
     else:
         target_cent_lik = 1.0
-        neighbor_cent_boost = 1.0
+        neighbor_cent_boost = 0.65
 
     # Capable resolved Gaia neighbors
     capable_neighbors = [a for a in blend_assessments if a.capable_of_causing_dip]
     if capable_neighbors:
         sum_cap_flux = sum(a.flux_fraction_in_aperture for a in capable_neighbors)
-        ntp_prior = 0.015 * min(1.0, sum_cap_flux * 5.0) * neighbor_cent_boost
-        neb_prior = 0.035 * min(1.0, sum_cap_flux * 5.0) * neighbor_cent_boost
+        ntp_prior = 0.010 * min(1.0, sum_cap_flux * 4.0) * neighbor_cent_boost
+        neb_prior = 0.022 * min(1.0, sum_cap_flux * 4.0) * neighbor_cent_boost
     else:
         ntp_prior = 0.0
         neb_prior = 0.0
 
     # Unnormalized posteriors across all 13 TRICERATOPS scenarios
-    # Base astrophysical priors (order-of-magnitude calibrated to Giacalone et al. 2021):
-    # Planet occurrence ~0.04, close/long-period EB ~0.006, bound companion ~0.35.
+    # Base astrophysical priors calibrated to Giacalone et al. (2021).
     scores: dict[str, float] = {
-        "TP": 0.040 * dur_lik_target * planet_rp_lik * planet_shape_lik * planet_sec_lik * target_cent_lik,
-        "EB": 0.0025 * dur_lik_target * eb_shape_lik * eb_unblended_depth_lik * eb_sec_lik * target_cent_lik,
-        "EBx2P": 0.0012 * dur_lik_target * eb_shape_lik * eb_unblended_depth_lik * target_cent_lik * (0.2 if undil_depth < 0.02 else 1.0),
-        "PTP": 0.012 * ao_bound_suppression * dur_lik_target * planet_rp_lik * planet_shape_lik * planet_sec_lik * target_cent_lik,
-        "PEB": 0.0008 * ao_bound_suppression * dur_lik_target * eb_shape_lik * eb_unblended_depth_lik * eb_sec_lik * target_cent_lik,
-        "STP": 0.0015 * ao_sec_suppression * dur_lik_bg * planet_shape_lik * planet_sec_lik * target_cent_lik,
-        "SEB": 0.0015 * ao_sec_suppression * dur_lik_bg * eb_shape_lik * eb_sec_lik * target_cent_lik,
-        "DTP": 0.0004 * ao_bg_suppression * bg_density_scale * bg_depth_suppression * dur_lik_bg * planet_shape_lik * target_cent_lik,
-        "DEB": 0.0006 * ao_bg_suppression * bg_density_scale * bg_depth_suppression * dur_lik_bg * eb_shape_lik * target_cent_lik,
-        "BTP": 0.0003 * ao_bg_suppression * bg_density_scale * bg_depth_suppression * dur_lik_bg * planet_shape_lik * target_cent_lik,
-        "BEB": 0.0012 * ao_bg_suppression * bg_density_scale * bg_depth_suppression * dur_lik_bg * eb_shape_lik * target_cent_lik,
+        "TP": 0.055 * dur_lik_target * planet_rp_lik * planet_shape_lik * planet_sec_lik * target_cent_lik,
+        "EB": 0.0022 * dur_lik_target * eb_shape_lik * eb_unblended_depth_lik * eb_sec_lik * target_cent_lik,
+        "EBx2P": 0.0008 * dur_lik_target * eb_shape_lik * eb_unblended_depth_lik * ebx2p_sec_lik * target_cent_lik * (0.2 if undil_depth < 0.02 else 1.0),
+        "PTP": 0.014 * ao_bound_suppression * dur_lik_target * planet_rp_lik * planet_shape_lik * planet_sec_lik * target_cent_lik,
+        "PEB": 0.0007 * ao_bound_suppression * dur_lik_target * eb_shape_lik * eb_unblended_depth_lik * eb_sec_lik * target_cent_lik,
+        "STP": 0.0008 * ao_sec_suppression * dur_lik_bg * planet_shape_lik * planet_sec_lik * target_cent_lik,
+        "SEB": 0.0010 * ao_sec_suppression * dur_lik_bg * eb_shape_lik * eb_sec_lik * target_cent_lik,
+        "DTP": 0.0003 * ao_bg_suppression * bg_density_scale * bg_depth_suppression * dur_lik_bg * planet_shape_lik * target_cent_lik,
+        "DEB": 0.0004 * ao_bg_suppression * bg_density_scale * bg_depth_suppression * dur_lik_bg * eb_shape_lik * target_cent_lik,
+        "BTP": 0.0002 * ao_bg_suppression * bg_density_scale * bg_depth_suppression * dur_lik_bg * planet_shape_lik * target_cent_lik,
+        "BEB": 0.0008 * ao_bg_suppression * bg_density_scale * bg_depth_suppression * dur_lik_bg * eb_shape_lik * target_cent_lik,
         "NTP": ntp_prior * dur_lik_bg * planet_shape_lik,
         "NEB": neb_prior * dur_lik_bg * eb_shape_lik,
     }
@@ -207,6 +211,7 @@ def compute_period_marginalized_fpp(
     dilution_factor: float = 1.0,
     secondary_max_depth_ppm: float | None = None,
     secondary_snr: float | None = None,
+    secondary_status: CheckStatus | None = None,
     v_shaped: bool = False,
     has_high_res_imaging: bool = False,
     contrast_curve_sep_arcsec: Sequence[float] | None = None,
@@ -266,6 +271,7 @@ def compute_period_marginalized_fpp(
             blend_assessments=blends,
             dilution_factor=dilution_factor,
             secondary_snr=secondary_snr,
+            secondary_status=secondary_status,
             v_shaped=v_shaped,
             has_high_res_imaging=has_high_res_imaging,
             contrast_curve_sep_arcsec=contrast_curve_sep_arcsec,

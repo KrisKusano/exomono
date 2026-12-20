@@ -1049,13 +1049,27 @@ def check_secondary_eclipse(
             best_btjd = float(t_sec)
 
     if max_snr >= fail_snr:
-        status: CheckStatus = "FAIL"
-        score = 0.0
-        explanation = (
-            f"Significant secondary eclipse detected at BTJD {best_btjd:.3f} "
-            f"(depth={best_depth_ppm:.0f} ppm, SNR={max_snr:.1f} >= {fail_snr:.1f}): "
-            "kills candidate as stellar eclipsing binary."
-        )
+        # In an unconstrained single-transit sector scan (many tested epochs), a shallow
+        # secondary dip (< 3000 ppm) paired with a shallow primary (< 3000 ppm) is frequently
+        # an inner transiting planet in a multi-planet system (e.g. HIP 9618 b/c) rather than
+        # a stellar secondary eclipse. Downgrade to WARN so the candidate is not falsely killed.
+        if n_tested >= 15 and primary_depth_ppm < 3000.0 and best_depth_ppm < 3000.0:
+            status: CheckStatus = "WARN"
+            score = 0.45
+            explanation = (
+                f"Additional shallow dip detected at BTJD {best_btjd:.3f} "
+                f"(depth={best_depth_ppm:.0f} ppm, SNR={max_snr:.1f} >= {fail_snr:.1f}) "
+                "in a shallow-primary single-transit sector: downgraded to WARN "
+                "(possible multi-planet system transit or secondary eclipse)."
+            )
+        else:
+            status = "FAIL"
+            score = 0.0
+            explanation = (
+                f"Significant secondary eclipse detected at BTJD {best_btjd:.3f} "
+                f"(depth={best_depth_ppm:.0f} ppm, SNR={max_snr:.1f} >= {fail_snr:.1f}): "
+                "kills candidate as stellar eclipsing binary."
+            )
     elif max_snr >= warn_snr:
         status = "WARN"
         score = 0.45

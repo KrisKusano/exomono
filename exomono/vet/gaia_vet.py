@@ -86,6 +86,8 @@ def check_gaia_epoch_rv(
     else:
         t = rv_ms = err_ms = np.array([], dtype=float)
 
+    rvs_floor_kms: float | None = None
+    excess_scatter_kms: float | None = None
     if n_epochs >= 3:
         w = 1.0 / (err_ms**2)
         mean_rv = float(np.sum(w * rv_ms) / np.sum(w))
@@ -133,12 +135,31 @@ def check_gaia_epoch_rv(
             scatter_kms = float(rv_scatter_kms)
             k_est_ms = math.sqrt(2.0) * scatter_kms * 1000.0
 
+        # Gate on 2.5-sigma excess above expected Gaia RVS single-star photon-noise floor
+        # (Katz et al. 2023), then subtract 1-sigma noise variance in quadrature so real
+        # binaries above the floor are not biased downward.
+        if grvs_mag is not None and math.isfinite(float(grvs_mag)):
+            rvs_floor_kms = max(
+                0.35, 0.35 * (10.0 ** (0.22 * max(float(grvs_mag) - 9.0, 0.0)))
+            )
+        else:
+            rvs_floor_kms = 1.0
+        if scatter_kms >= 2.5 * rvs_floor_kms:
+            excess_scatter_kms = math.sqrt(max(0.0, scatter_kms ** 2 - rvs_floor_kms ** 2))
+        else:
+            excess_scatter_kms = 0.0
+        k_implied_ms = math.sqrt(2.0) * excess_scatter_kms * 1000.0
+
         m_vals = [
             _rv_mass_mjup_sini(k_est_ms, float(p_d), host_mass_msun, eccentricity) / sin_i_eff
             for p_d in periods
         ]
+        m_imp_vals = [
+            _rv_mass_mjup_sini(k_implied_ms, float(p_d), host_mass_msun, eccentricity) / sin_i_eff
+            for p_d in periods
+        ]
         m_max_p50 = float(np.median(m_vals))
-        m_implied = m_max_p50 if k_est_ms >= 1000.0 else 0.0
+        m_implied = float(np.median(m_imp_vals)) if k_implied_ms >= 1000.0 else 0.0
     else:
         return CheckResult(
             name="gaia_epoch_rv",
@@ -187,6 +208,10 @@ def check_gaia_epoch_rv(
         metrics={
             "n_rv_epochs": int(n_epochs),
             "rv_scatter_kms": float(scatter_kms),
+            "rvs_floor_kms": float(rvs_floor_kms) if rvs_floor_kms is not None else None,
+            "excess_scatter_kms": (
+                float(excess_scatter_kms) if excess_scatter_kms is not None else None
+            ),
             "max_companion_mass_mjup_p50": float(m_max_p50),
             "min_implied_mass_mjup": float(m_implied),
             "grvs_mag": float(grvs_mag) if grvs_mag is not None else None,
