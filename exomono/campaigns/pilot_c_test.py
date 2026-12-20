@@ -127,6 +127,59 @@ class PilotCTest(absltest.TestCase):
         self.assertTrue((tmpdir / "pilot_c" / "pilot_c_summary.json").exists())
         self.assertTrue((tmpdir / "pilot_c" / "pilot_c_summary.md").exists())
 
+    def test_pilot_c_parallel_workers_runs_cleanly(self):
+        tmpdir = Path(self.create_tempdir().full_path)
+        cfg = config.PipelineConfig(cache_dir=tmpdir / "cache_par")
+        t = np.arange(1950.0, 1977.0, 0.5 / 24.0)
+        lcs_by_tic = {}
+        cands = []
+        for idx, (sid, tic) in enumerate([(7001, 5001), (7002, 5002), (7003, 5003)]):
+            rng = np.random.default_rng(200 + idx)
+            f = inject_trapezoid_transit(
+                t,
+                1.0 + rng.normal(0.0, 2e-4, size=t.size),
+                t0_btjd=1964.0,
+                duration_hours=18.0,
+                depth_ppm=4000.0,
+            )
+            lcs_by_tic[tic] = TessLightCurveData(
+                tic_id=tic,
+                sector=22,
+                author="SPOC",
+                cadence_sec=1800.0,
+                time_btjd=t.tolist(),
+                flux=f.tolist(),
+                flux_err=[2e-4] * len(t),
+                quality=[0] * len(t),
+            )
+            cands.append(
+                ap.AccelerationCandidate(
+                    source_id=sid,
+                    tic_id=tic,
+                    ra_deg=290.0 + 0.1 * idx,
+                    dec_deg=50.0,
+                    tmag=9.5,
+                    accel_significance=12.0 + idx,
+                    hgca_chi2=25.0,
+                )
+            )
+
+        report = run_pilot_c_sweep(
+            output_dir=tmpdir / "pilot_c_par",
+            cfg=cfg,
+            candidates=cands,
+            max_targets=3,
+            sector_predictor=lambda ra, dec: [
+                TessSectorVisibility(sector=22, camera=1, ccd=1, col_pix=10.0, row_pix=10.0)
+            ],
+            lc_fetcher=lambda tic, secs: [lcs_by_tic[tic]],
+            offline=True,
+            max_workers=3,
+        )
+        self.assertEqual(report.n_resolved_tic, 3)
+        self.assertEqual(report.n_lightcurves_scanned, 3)
+        self.assertGreaterEqual(report.n_dip_hits, 3)
+
 
 if __name__ == "__main__":
     absltest.main()

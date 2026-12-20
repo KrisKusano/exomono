@@ -15,6 +15,7 @@ from concurrent import futures
 import io
 import json
 from pathlib import Path
+import threading
 from typing import Callable, Sequence, TypeVar
 
 from absl import logging
@@ -168,6 +169,8 @@ DEFAULT_MAST_TIMEOUT_SEC = 30.0
 DEFAULT_TARGET_FETCH_TIMEOUT_SEC = 90.0
 MAST_INVOKE_URL = "https://mast.stsci.edu/api/v0/invoke"
 MAST_DOWNLOAD_URL = "https://mast.stsci.edu/api/v0.1/Download/file"
+# Serialize non-thread-safe astroquery.mast / lightkurve global session & cache I/O.
+_LIGHTKURVE_LOCK = threading.Lock()
 
 
 def _fits_bytes_to_lc_data(
@@ -436,15 +439,16 @@ class TessClient:
                 )
         eff_timeout = self._per_target_timeout_sec if timeout_sec is None else timeout_sec
         results: list[TessLightCurveData] = []
-        search = _run_with_timeout(
-            lambda: lk.search_lightcurve(
-                f"TIC {tic_id}",
-                mission="TESS",
-                sector=list(sectors) if sectors is not None else None,
-            ),
-            eff_timeout,
-            f"TESS LC search TIC {tic_id}",
-        )
+        with _LIGHTKURVE_LOCK:
+            search = _run_with_timeout(
+                lambda: lk.search_lightcurve(
+                    f"TIC {tic_id}",
+                    mission="TESS",
+                    sector=list(sectors) if sectors is not None else None,
+                ),
+                eff_timeout,
+                f"TESS LC search TIC {tic_id}",
+            )
         if len(search) == 0:
             logging.info("No TESS light curves found for TIC %d.", tic_id)
             return results
@@ -488,11 +492,12 @@ class TessClient:
                     )
                     continue
 
-            lc = _run_with_timeout(
-                lambda r=row: r.download(quality_bitmask=0),  # type: ignore[attr-defined]
-                eff_timeout,
-                f"TESS LC download TIC {tic_id} S{sector} ({author})",
-            )
+            with _LIGHTKURVE_LOCK:
+                lc = _run_with_timeout(
+                    lambda r=row: r.download(quality_bitmask=0),  # type: ignore[attr-defined]
+                    eff_timeout,
+                    f"TESS LC download TIC {tic_id} S{sector} ({author})",
+                )
             if lc is None:
                 continue
             lc_data = _lightkurve_to_lc_data(lc, tic_id, sector, author, cadence_sec)
@@ -609,16 +614,17 @@ class TessClient:
                 )
 
         def _download_tpf():
-            if not skip_spoc_search:
-                search = lk.search_targetpixelfile(
-                    f"TIC {tic_id}", mission="TESS", sector=sector
-                )
-                if len(search) > 0:
-                    return search[0].download(quality_bitmask=0)
-            cut_search = lk.search_tesscut(f"TIC {tic_id}", sector=sector)
-            if len(cut_search) > 0:
-                return cut_search[0].download(cutout_size=cutout_size)
-            return None
+            with _LIGHTKURVE_LOCK:
+                if not skip_spoc_search:
+                    search = lk.search_targetpixelfile(
+                        f"TIC {tic_id}", mission="TESS", sector=sector
+                    )
+                    if len(search) > 0:
+                        return search[0].download(quality_bitmask=0)
+                cut_search = lk.search_tesscut(f"TIC {tic_id}", sector=sector)
+                if len(cut_search) > 0:
+                    return cut_search[0].download(cutout_size=cutout_size)
+                return None
 
         tpf = _run_with_timeout(
             _download_tpf, eff_timeout, f"TESS TPF fetch TIC {tic_id} S{sector}"

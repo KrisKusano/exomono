@@ -17,6 +17,8 @@ import csv
 import io
 import json
 import math
+import threading
+import time
 from typing import Any, Literal
 import xml.etree.ElementTree as ET
 
@@ -246,12 +248,41 @@ class GaiaDR4Client:
         tap_url: str = GAIA_TAP_SYNC_URL,
         datalink_url: str = GAIA_DATALINK_URL,
         timeout_sec: float = 60.0,
+        datalink_timeout_sec: float = 5.0,
+        datalink_download_timeout_sec: float = 12.0,
+        datalink_cooldown_sec: float = 180.0,
+        max_concurrent_requests: int = 4,
+        datalink_error_threshold: int = 3,
     ) -> None:
         self._cache = cache
         self._owns_client = http_client is None
         self._http = http_client or httpx.Client(timeout=timeout_sec)
         self._tap_url = tap_url
         self._datalink_url = datalink_url
+        self._datalink_timeout_sec = min(float(timeout_sec), float(datalink_timeout_sec))
+        self._datalink_download_timeout_sec = min(
+            float(timeout_sec), max(float(datalink_download_timeout_sec), self._datalink_timeout_sec)
+        )
+        self._datalink_cooldown_sec = max(0.0, float(datalink_cooldown_sec))
+        self._lock = threading.RLock()
+        self._semaphore = threading.Semaphore(max(1, int(max_concurrent_requests)))
+        self._datalink_links_cache: dict[tuple[str, int], list[DataLinkProduct]] = {}
+        self._datalink_consecutive_errors: int = 0
+        self._datalink_disabled_until: float = 0.0
+        self._datalink_last_error: str | None = None
+        self._datalink_error_threshold: int = max(1, int(datalink_error_threshold))
+
+    @property
+    def datalink_circuit_open(self) -> bool:
+        """True while the DataLink transport circuit-breaker is in cooldown."""
+        with self._lock:
+            return time.monotonic() < self._datalink_disabled_until
+
+    @property
+    def last_datalink_error(self) -> str | None:
+        """Last transport error observed on Gaia DataLink, if any."""
+        with self._lock:
+            return self._datalink_last_error
 
     def close(self) -> None:
         if self._owns_client:
@@ -265,17 +296,18 @@ class GaiaDR4Client:
 
     def query_adql(self, adql: str) -> list[dict[str, Any]]:
         """Execute a synchronous ADQL query and return rows as dicts."""
-        resp = self._http.post(
-            self._tap_url,
-            data={
-                "REQUEST": "doQuery",
-                "LANG": "ADQL",
-                "FORMAT": "json",
-                "QUERY": adql,
-            },
-        )
-        resp.raise_for_status()
-        payload = resp.json()
+        with self._semaphore:
+            resp = self._http.post(
+                self._tap_url,
+                data={
+                    "REQUEST": "doQuery",
+                    "LANG": "ADQL",
+                    "FORMAT": "json",
+                    "QUERY": adql,
+                },
+            )
+            resp.raise_for_status()
+            payload = resp.json()
         col_names = [col["name"] for col in payload.get("metadata", [])]
         rows = payload.get("data", [])
         return [dict(zip(col_names, row)) for row in rows]
@@ -410,14 +442,55 @@ class GaiaDR4Client:
         self,
         source_id: int,
         release: str = "Gaia DR4",
+        use_cache: bool = True,
     ) -> list[DataLinkProduct]:
-        """Retrieve available DataLink epoch product URLs for a Gaia `source_id`."""
-        resp = self._http.get(
-            self._datalink_url,
-            params={"ID": f"{release} {source_id}"},
-        )
-        resp.raise_for_status()
-        return parse_datalink_votable(resp.text)
+        """Retrieve available DataLink epoch product URLs for a Gaia `source_id`.
+
+        Caches discovered links (including empty results) per `(release, source_id)`
+        so requesting multiple epoch product types (`epoch_rv`, `epoch_astrometry`,
+        `epoch_photometry`) for the same star only queries ESA DataLink once, and
+        trips a session circuit-breaker after consecutive transport timeouts.
+        """
+        cache_key = (str(release), int(source_id))
+        now = time.monotonic()
+        with self._lock:
+            if use_cache and cache_key in self._datalink_links_cache:
+                return list(self._datalink_links_cache[cache_key])
+            if now < self._datalink_disabled_until:
+                return []
+
+        try:
+            with self._semaphore:
+                resp = self._http.get(
+                    self._datalink_url,
+                    params={"ID": f"{release} {source_id}"},
+                    timeout=self._datalink_timeout_sec,
+                )
+                resp.raise_for_status()
+                products = parse_datalink_votable(resp.text)
+        except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+            with self._lock:
+                self._datalink_consecutive_errors += 1
+                self._datalink_last_error = str(exc)
+                if self._datalink_consecutive_errors >= self._datalink_error_threshold:
+                    was_open = time.monotonic() < self._datalink_disabled_until
+                    self._datalink_disabled_until = time.monotonic() + self._datalink_cooldown_sec
+                    if not was_open:
+                        logging.warning(
+                            "Gaia DataLink timed out / failed %d consecutive times (%s); "
+                            "pausing DataLink lookups for %.0fs.",
+                            self._datalink_consecutive_errors,
+                            exc,
+                            self._datalink_cooldown_sec,
+                        )
+            raise
+
+        with self._lock:
+            self._datalink_consecutive_errors = 0
+            self._datalink_disabled_until = 0.0
+            self._datalink_last_error = None
+            self._datalink_links_cache[cache_key] = list(products)
+        return list(products)
 
     def fetch_epoch_product(
         self,
@@ -459,9 +532,12 @@ class GaiaDR4Client:
             )
             return None
 
-        resp = self._http.get(matched[0].access_url)
-        resp.raise_for_status()
-        raw = resp.content
+        with self._semaphore:
+            resp = self._http.get(
+                matched[0].access_url, timeout=self._datalink_download_timeout_sec
+            )
+            resp.raise_for_status()
+            raw = resp.content
         if self._cache is not None:
             self._cache.put_bytes(
                 cache_key,

@@ -13,6 +13,7 @@ Cross-checks against:
 
 from __future__ import annotations
 
+from concurrent import futures
 from typing import Any, Mapping, Sequence
 
 from absl import logging
@@ -91,52 +92,110 @@ def check_novelty_extended(
     del t0_btjd
     warnings: list[str] = []
 
-    if archive_client is not None:
-        try:
-            base_report = archive_client.check_novelty(tic_id, ra_deg, dec_deg)
-            warnings.extend(base_report.warnings)
-        except Exception as exc:  # pylint: disable=broad-except
-            warnings.append(f"Base novelty lookup unavailable: {exc}")
-            base_report = NoveltyReport(tic_id=tic_id, status="NOVEL", warnings=[str(exc)])
+    if archive_client is not None and vizier_rows_by_catalog is None:
+        # Execute independent novelty/EB archive lookups concurrently.
+        def _run_base() -> tuple[NoveltyReport, list[str]]:
+            try:
+                rep = archive_client.check_novelty(tic_id, ra_deg, dec_deg)
+                return rep, list(rep.warnings)
+            except Exception as exc:  # pylint: disable=broad-except
+                return (
+                    NoveltyReport(tic_id=tic_id, status="NOVEL", warnings=[str(exc)]),
+                    [f"Base novelty lookup unavailable: {exc}"],
+                )
+
+        def _run_ctois() -> tuple[list[dict[str, Any]], list[str]]:
+            if ctois_override is not None:
+                return [dict(r) for r in ctois_override], []
+            try:
+                return archive_client.query_exofop_ctois(tic_id), []
+            except Exception as exc:  # pylint: disable=broad-except
+                return [], [f"ExoFOP CTOI lookup unavailable: {exc}"]
+
+        def _run_vizier(ckey: str) -> tuple[list[dict[str, Any]], list[str]]:
+            local_w: list[str] = []
+            rows = _get_vizier_rows(
+                ckey, ra_deg, dec_deg, radius_arcsec, archive_client, None, local_w
+            )
+            return rows, local_w
+
+        def _run_b26() -> list[dict[str, Any]]:
+            if binnenfeld26_matches is not None:
+                return [dict(r) for r in binnenfeld26_matches]
+            return archive_client.query_binnenfeld26_matches(
+                tic_id=tic_id,
+                source_id=source_id,
+                ra_deg=ra_deg,
+                dec_deg=dec_deg,
+                radius_arcsec=radius_arcsec,
+            )
+
+        with futures.ThreadPoolExecutor(max_workers=4) as pool:
+            f_base = pool.submit(_run_base)
+            f_ctois = pool.submit(_run_ctois)
+            f_tess_eb = pool.submit(_run_vizier, "tess_eb_prsa2022")
+            f_gaia_veb = pool.submit(_run_vizier, "gaia_veb_mowlavi2023")
+            f_pht = pool.submit(_run_vizier, "pht_eisner2021")
+            f_hawthorn = pool.submit(_run_vizier, "hawthorn2024_duotransits")
+            f_vsx = pool.submit(_run_vizier, "aavso_vsx")
+            f_b26 = pool.submit(_run_b26)
+
+            base_report, w_base = f_base.result()
+            ctois, w_ctois = f_ctois.result()
+            tess_eb_rows, w_teb = f_tess_eb.result()
+            gaia_veb_rows, w_veb = f_gaia_veb.result()
+            pht_rows, w_pht = f_pht.result()
+            hawthorn_rows, w_haw = f_hawthorn.result()
+            vsx_rows, w_vsx = f_vsx.result()
+            b26_rows = f_b26.result()
+            warnings.extend(w_base + w_ctois + w_teb + w_veb + w_pht + w_haw + w_vsx)
     else:
-        base_report = NoveltyReport(tic_id=tic_id, status="NOVEL")
+        if archive_client is not None:
+            try:
+                base_report = archive_client.check_novelty(tic_id, ra_deg, dec_deg)
+                warnings.extend(base_report.warnings)
+            except Exception as exc:  # pylint: disable=broad-except
+                warnings.append(f"Base novelty lookup unavailable: {exc}")
+                base_report = NoveltyReport(tic_id=tic_id, status="NOVEL", warnings=[str(exc)])
+        else:
+            base_report = NoveltyReport(tic_id=tic_id, status="NOVEL")
 
-    # 1. ExoFOP-TESS CTOIs
-    ctois: list[dict[str, Any]] = []
-    if ctois_override is not None:
-        ctois = [dict(r) for r in ctois_override]
-    elif archive_client is not None:
-        try:
-            ctois = archive_client.query_exofop_ctois(tic_id)
-        except Exception as exc:  # pylint: disable=broad-except
-            warnings.append(f"ExoFOP CTOI lookup unavailable: {exc}")
+        # 1. ExoFOP-TESS CTOIs
+        ctois = []
+        if ctois_override is not None:
+            ctois = [dict(r) for r in ctois_override]
+        elif archive_client is not None:
+            try:
+                ctois = archive_client.query_exofop_ctois(tic_id)
+            except Exception as exc:  # pylint: disable=broad-except
+                warnings.append(f"ExoFOP CTOI lookup unavailable: {exc}")
 
-    # 2. VizieR catalogs (TESS EB, Gaia VEB, PHT, Hawthorn24, AAVSO VSX)
-    tess_eb_rows = _get_vizier_rows(
-        "tess_eb_prsa2022", ra_deg, dec_deg, radius_arcsec, archive_client, vizier_rows_by_catalog, warnings
-    )
-    gaia_veb_rows = _get_vizier_rows(
-        "gaia_veb_mowlavi2023", ra_deg, dec_deg, radius_arcsec, archive_client, vizier_rows_by_catalog, warnings
-    )
-    pht_rows = _get_vizier_rows(
-        "pht_eisner2021", ra_deg, dec_deg, radius_arcsec, archive_client, vizier_rows_by_catalog, warnings
-    )
-    hawthorn_rows = _get_vizier_rows(
-        "hawthorn2024_duotransits", ra_deg, dec_deg, radius_arcsec, archive_client, vizier_rows_by_catalog, warnings
-    )
-    vsx_rows = _get_vizier_rows(
-        "aavso_vsx", ra_deg, dec_deg, radius_arcsec, archive_client, vizier_rows_by_catalog, warnings
-    )
-
-    # 3. Binnenfeld et al. (2026) Gaia DR4 x TESS
-    if binnenfeld26_matches is not None:
-        b26_rows = [dict(r) for r in binnenfeld26_matches]
-    elif archive_client is not None:
-        b26_rows = archive_client.query_binnenfeld26_matches(
-            tic_id=tic_id, source_id=source_id, ra_deg=ra_deg, dec_deg=dec_deg, radius_arcsec=radius_arcsec
+        # 2. VizieR catalogs (TESS EB, Gaia VEB, PHT, Hawthorn24, AAVSO VSX)
+        tess_eb_rows = _get_vizier_rows(
+            "tess_eb_prsa2022", ra_deg, dec_deg, radius_arcsec, archive_client, vizier_rows_by_catalog, warnings
         )
-    else:
-        b26_rows = []
+        gaia_veb_rows = _get_vizier_rows(
+            "gaia_veb_mowlavi2023", ra_deg, dec_deg, radius_arcsec, archive_client, vizier_rows_by_catalog, warnings
+        )
+        pht_rows = _get_vizier_rows(
+            "pht_eisner2021", ra_deg, dec_deg, radius_arcsec, archive_client, vizier_rows_by_catalog, warnings
+        )
+        hawthorn_rows = _get_vizier_rows(
+            "hawthorn2024_duotransits", ra_deg, dec_deg, radius_arcsec, archive_client, vizier_rows_by_catalog, warnings
+        )
+        vsx_rows = _get_vizier_rows(
+            "aavso_vsx", ra_deg, dec_deg, radius_arcsec, archive_client, vizier_rows_by_catalog, warnings
+        )
+
+        # 3. Binnenfeld et al. (2026) Gaia DR4 x TESS
+        if binnenfeld26_matches is not None:
+            b26_rows = [dict(r) for r in binnenfeld26_matches]
+        elif archive_client is not None:
+            b26_rows = archive_client.query_binnenfeld26_matches(
+                tic_id=tic_id, source_id=source_id, ra_deg=ra_deg, dec_deg=dec_deg, radius_arcsec=radius_arcsec
+            )
+        else:
+            b26_rows = []
 
     # 4. Separate true EBs from non-EB stellar variability in SIMBAD & VSX
     simbad_ebs = [

@@ -284,6 +284,51 @@ class GaiaDR4Test(parameterized.TestCase):
         )
         self.assertEqual(tic_cone, 298663873)
 
+    def test_datalink_links_cache_and_circuit_breaker(self):
+        links_calls = {"n": 0}
+        empty_votable = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<VOTABLE xmlns="http://www.ivoa.net/xml/VOTable/v1.3">'
+            '<RESOURCE type="results"><TABLE>'
+            '<FIELD name="ID"/><FIELD name="access_url"/><FIELD name="semantics"/>'
+            '<FIELD name="content_type"/><FIELD name="description"/>'
+            '<DATA><TABLEDATA></TABLEDATA></DATA></TABLE></RESOURCE></VOTABLE>'
+        )
+
+        def handler_ok(request: httpx.Request) -> httpx.Response:
+            links_calls["n"] += 1
+            return httpx.Response(200, text=empty_votable)
+
+        http_ok = httpx.Client(transport=httpx.MockTransport(handler_ok))
+        with gaia_dr4.GaiaDR4Client(http_client=http_ok) as client:
+            # Querying all 3 epoch product types for the same source_id hits DataLink once.
+            self.assertIsNone(client.fetch_epoch_product(123456, "epoch_rv"))
+            self.assertIsNone(client.fetch_epoch_product(123456, "epoch_astrometry"))
+            self.assertIsNone(client.fetch_epoch_product(123456, "epoch_photometry"))
+            self.assertEqual(links_calls["n"], 1)
+
+        # Circuit-breaker trips after 3 consecutive transport timeouts and enters cooldown.
+        timeout_calls = {"n": 0}
+
+        def handler_timeout(request: httpx.Request) -> httpx.Response:
+            timeout_calls["n"] += 1
+            raise httpx.ReadTimeout("simulated ESA DataLink timeout")
+
+        http_to = httpx.Client(transport=httpx.MockTransport(handler_timeout))
+        with gaia_dr4.GaiaDR4Client(
+            http_client=http_to,
+            datalink_error_threshold=3,
+            datalink_cooldown_sec=60.0,
+        ) as client:
+            for sid in (101, 102, 103):
+                with self.assertRaises(httpx.ReadTimeout):
+                    client.fetch_datalink_products(sid)
+            self.assertTrue(client.datalink_circuit_open)
+            # Subsequent calls during cooldown short-circuit without network I/O.
+            self.assertEqual(client.fetch_datalink_products(104), [])
+            self.assertEqual(client.fetch_datalink_products(105), [])
+            self.assertEqual(timeout_calls["n"], 3)
+
 
 if __name__ == "__main__":
     absltest.main()

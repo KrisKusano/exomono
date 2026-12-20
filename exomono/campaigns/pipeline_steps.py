@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent import futures
 import datetime
 import json
 import math
@@ -65,6 +66,7 @@ class CandidateTelemetry(BaseModel):
     diff_image: Any = None
     neighbor_pixel_offsets: list[tuple[float, float]] | None = None
     host_summary: dict[str, MetricValue] = Field(default_factory=dict)
+    datalink_unavailable_reason: str | None = None
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -89,39 +91,40 @@ def ensure_candidate_parent_rows(
     snr: float = 10.0,
 ) -> None:
     """Idempotently ensure `TargetRecord`, `run`, and `CandidateRecord` exist (FK safety)."""
-    if store.get_target(tic_id) is None:
-        store.upsert_target(
-            db.TargetRecord(
-                tic_id=tic_id,
-                gaia_dr4_source_id=gaia_source_id,
-                ra_deg=ra_deg,
-                dec_deg=dec_deg,
-                tmag=tmag,
-                radius_rsun=host_radius_rsun,
-                mass_msun=host_mass_msun,
-                rho_star_cgs=rho_star_cgs,
-                sectors_observed=[sector] if sector > 0 else [],
+    with store.lock:
+        if store.get_target(tic_id) is None:
+            store.upsert_target(
+                db.TargetRecord(
+                    tic_id=tic_id,
+                    gaia_dr4_source_id=gaia_source_id,
+                    ra_deg=ra_deg,
+                    dec_deg=dec_deg,
+                    tmag=tmag,
+                    radius_rsun=host_radius_rsun,
+                    mass_msun=host_mass_msun,
+                    rho_star_cgs=rho_star_cgs,
+                    sectors_observed=[sector] if sector > 0 else [],
+                )
             )
-        )
 
-    if store.connection.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone() is None:
-        store.create_run(run_id=run_id, mode=discovery_mode, config_hash=config_hash)
+        if store.connection.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone() is None:
+            store.create_run(run_id=run_id, mode=discovery_mode, config_hash=config_hash)
 
-    if store.connection.execute("SELECT 1 FROM candidates WHERE candidate_id = ?", (candidate_id,)).fetchone() is None:
-        store.insert_candidate(
-            db.CandidateRecord(
-                candidate_id=candidate_id,
-                run_id=run_id,
-                tic_id=tic_id,
-                discovery_mode=discovery_mode,
-                t0_btjd=t0_btjd,
-                duration_hours=duration_hours,
-                depth_ppm=depth_ppm,
-                snr=float(snr),
-                sector=sector,
-                status="NEW",
+        if store.connection.execute("SELECT 1 FROM candidates WHERE candidate_id = ?", (candidate_id,)).fetchone() is None:
+            store.insert_candidate(
+                db.CandidateRecord(
+                    candidate_id=candidate_id,
+                    run_id=run_id,
+                    tic_id=tic_id,
+                    discovery_mode=discovery_mode,
+                    t0_btjd=t0_btjd,
+                    duration_hours=duration_hours,
+                    depth_ppm=depth_ppm,
+                    snr=float(snr),
+                    sector=sector,
+                    status="NEW",
+                )
             )
-        )
 
 
 def persist_vetting_results_for_candidate(
@@ -146,44 +149,45 @@ def persist_vetting_results_for_candidate(
     snr: float = 10.0,
 ) -> CheckStatus:
     """Persist all `CheckResult` rows to `ExoMonoDB` with full FK parent safety."""
-    ensure_candidate_parent_rows(
-        store=store,
-        candidate_id=candidate_id,
-        tic_id=tic_id,
-        t0_btjd=t0_btjd,
-        duration_hours=duration_hours,
-        depth_ppm=depth_ppm,
-        sector=sector,
-        ra_deg=ra_deg,
-        dec_deg=dec_deg,
-        tmag=tmag,
-        host_radius_rsun=host_radius_rsun,
-        host_mass_msun=host_mass_msun,
-        rho_star_cgs=rho_star_cgs,
-        gaia_source_id=gaia_source_id,
-        run_id=run_id,
-        discovery_mode=discovery_mode,
-        config_hash=config_hash,
-        snr=snr,
-    )
-    for res in results:
-        store.record_vetting_result(
-            db.VettingResultRecord(
-                candidate_id=candidate_id,
-                check_name=res.name,
-                status=res.status,
-                score=res.score,
-                metrics=res.metrics,
-                explanation=res.explanation,
-            )
+    with store.lock:
+        ensure_candidate_parent_rows(
+            store=store,
+            candidate_id=candidate_id,
+            tic_id=tic_id,
+            t0_btjd=t0_btjd,
+            duration_hours=duration_hours,
+            depth_ppm=depth_ppm,
+            sector=sector,
+            ra_deg=ra_deg,
+            dec_deg=dec_deg,
+            tmag=tmag,
+            host_radius_rsun=host_radius_rsun,
+            host_mass_msun=host_mass_msun,
+            rho_star_cgs=rho_star_cgs,
+            gaia_source_id=gaia_source_id,
+            run_id=run_id,
+            discovery_mode=discovery_mode,
+            config_hash=config_hash,
+            snr=snr,
         )
-    agg = aggregate_status(results)
-    new_status = "REJECTED" if agg == "FAIL" else "VETTED"
-    store.connection.execute(
-        "UPDATE candidates SET status = ? WHERE candidate_id = ?",
-        (new_status, candidate_id),
-    )
-    store.connection.commit()
+        for res in results:
+            store.record_vetting_result(
+                db.VettingResultRecord(
+                    candidate_id=candidate_id,
+                    check_name=res.name,
+                    status=res.status,
+                    score=res.score,
+                    metrics=res.metrics,
+                    explanation=res.explanation,
+                )
+            )
+        agg = aggregate_status(results)
+        new_status = "REJECTED" if agg == "FAIL" else "VETTED"
+        store.connection.execute(
+            "UPDATE candidates SET status = ? WHERE candidate_id = ?",
+            (new_status, candidate_id),
+        )
+        store.connection.commit()
     return agg
 
 
@@ -473,29 +477,41 @@ def gather_candidate_telemetry(
     cfg: config.PipelineConfig | None = None,
     offline: bool = False,
     fetch_tpf: bool = True,
+    star_cache: dict[int, dict[str, Any]] | None = None,
 ) -> CandidateTelemetry:
-    """Collect host stellar parameters, Gaia DR4 neighbors/DataLink epochs, and TPF cutout."""
+    """Collect host stellar parameters, Gaia DR4 neighbors/DataLink epochs, and TPF cutout.
+
+    When `star_cache` is provided (typically a per-star dict shared across multiple hits
+    on the same TIC), host stellar parameters, Gaia DataLink epoch products, and valid
+    Gaia neighbor cones are reused instead of re-queried.
+    """
     cfg = cfg or config.PipelineConfig()
     warnings: list[str] = []
+    cached_star = star_cache.get(int(tic_id)) if star_cache is not None else None
 
     if not offline:
-        host_params, h_warns = fetch_host_stellar_params(
-            tic_id=tic_id,
-            ra_deg=ra_deg,
-            dec_deg=dec_deg,
-            gaia_source_id=gaia_source_id,
-            default_tmag=tmag,
-            default_radius_rsun=host_radius_rsun,
-            default_radius_err_rsun=host_radius_err_rsun,
-            default_mass_msun=host_mass_msun,
-            default_logg=host_logg,
-            default_teff_k=host_teff_k,
-            default_rho_star_cgs=rho_star_cgs,
-            default_parallax_mas=parallax_mas,
-            gaia_client=gaia_client,
-            http_client=http_client,
-        )
-        warnings.extend(h_warns)
+        if cached_star is not None and "host_params" in cached_star:
+            host_params = dict(cached_star["host_params"])
+        else:
+            host_params, h_warns = fetch_host_stellar_params(
+                tic_id=tic_id,
+                ra_deg=ra_deg,
+                dec_deg=dec_deg,
+                gaia_source_id=gaia_source_id,
+                default_tmag=tmag,
+                default_radius_rsun=host_radius_rsun,
+                default_radius_err_rsun=host_radius_err_rsun,
+                default_mass_msun=host_mass_msun,
+                default_logg=host_logg,
+                default_teff_k=host_teff_k,
+                default_rho_star_cgs=rho_star_cgs,
+                default_parallax_mas=parallax_mas,
+                gaia_client=gaia_client,
+                http_client=http_client,
+            )
+            warnings.extend(h_warns)
+            if star_cache is not None and not h_warns:
+                star_cache.setdefault(int(tic_id), {})["host_params"] = dict(host_params)
     else:
         eff_rho = (
             float(rho_star_cgs)
@@ -526,59 +542,141 @@ def gather_candidate_telemetry(
         if eff_tmag < 8.0
         else cfg.vetting.gaia_neighbor_search_arcsec
     )
+    obs_epoch_jy = 2018.5 + max(float(t0_btjd) - 1325.0, 0.0) / 365.25
+    needed_dm = adaptive_blend_delta_mag(max(depth_ppm, 50.0))
+
     neighbors: list[GaiaNeighbor] = []
     queried_cone: float | None = None
     epoch_rv: GaiaEpochRV | None = None
     epoch_astro: GaiaEpochAstrometry | None = None
     epoch_phot: GaiaEpochPhotometry | None = None
+    tpf_path: Path | None = None
 
-    if not offline and gaia_client is not None:
+    cached_star = star_cache.get(int(tic_id)) if star_cache is not None else None
+    reuse_neighbors = (
+        cached_star is not None
+        and "neighbors" in cached_star
+        and float(cached_star.get("neighbors_cone", 0.0)) >= float(cone)
+        and float(cached_star.get("neighbors_dm", -1.0)) >= float(needed_dm)
+        and abs(float(cached_star.get("neighbors_epoch", -1e9)) - obs_epoch_jy) < 0.5
+    )
+    reuse_datalink = cached_star is not None and cached_star.get("datalink_fetched", False)
+
+    def _fetch_neighbors() -> tuple[list[GaiaNeighbor], float | None, list[str]]:
+        if reuse_neighbors and cached_star is not None:
+            return list(cached_star["neighbors"]), float(cached_star["neighbors_cone"]), []
+        if offline or gaia_client is None:
+            return [], None, []
         try:
-            obs_epoch_jy = 2018.5 + max(float(t0_btjd) - 1325.0, 0.0) / 365.25
-            neighbors = gaia_client.query_neighbors(
+            nb = gaia_client.query_neighbors(
                 ra_deg=eff_ra,
                 dec_deg=eff_dec,
                 radius_arcsec=cone,
                 target_gmag=eff_tmag,
-                max_delta_mag=adaptive_blend_delta_mag(max(depth_ppm, 50.0)),
+                max_delta_mag=needed_dm,
                 obs_epoch_jyear=obs_epoch_jy,
             )
-            queried_cone = float(cone)
+            return nb, float(cone), []
         except Exception as exc:  # pylint: disable=broad-except
-            warnings.append(f"Gaia neighbor cone query failed for TIC {tic_id}: {exc}")
+            return [], None, [f"Gaia neighbor cone query failed for TIC {tic_id}: {exc}"]
 
-        if eff_gid is not None:
-            for ptype, attr in (
-                ("epoch_rv", "rv"),
-                ("epoch_astrometry", "astro"),
-                ("epoch_photometry", "phot"),
-            ):
-                try:
-                    prod = gaia_client.fetch_epoch_product(eff_gid, ptype)  # type: ignore[arg-type]
-                    if attr == "rv" and isinstance(prod, GaiaEpochRV):
-                        epoch_rv = prod
-                    elif attr == "astro" and isinstance(prod, GaiaEpochAstrometry):
-                        epoch_astro = prod
-                    elif attr == "phot" and isinstance(prod, GaiaEpochPhotometry):
-                        epoch_phot = prod
-                except Exception as exc:  # pylint: disable=broad-except
-                    logging.debug("Gaia DataLink %s unavailable for %s: %s", ptype, eff_gid, exc)
+    def _fetch_datalink() -> tuple[
+        GaiaEpochRV | None,
+        GaiaEpochAstrometry | None,
+        GaiaEpochPhotometry | None,
+        str | None,
+        list[str],
+    ]:
+        if reuse_datalink and cached_star is not None:
+            return (
+                cached_star.get("epoch_rv"),
+                cached_star.get("epoch_astro"),
+                cached_star.get("epoch_phot"),
+                None,
+                [],
+            )
+        if offline or gaia_client is None or eff_gid is None:
+            return None, None, None, None, []
+        if getattr(gaia_client, "datalink_circuit_open", False):
+            reason = (
+                "Gaia DR4 DataLink paused (circuit-breaker cooldown after repeated timeouts); "
+                "epoch RV/astrometry/photometry checks skipped."
+            )
+            return None, None, None, reason, [f"{reason} (source_id={eff_gid})"]
+        rv_p: GaiaEpochRV | None = None
+        astro_p: GaiaEpochAstrometry | None = None
+        phot_p: GaiaEpochPhotometry | None = None
+        for ptype, attr in (
+            ("epoch_rv", "rv"),
+            ("epoch_astrometry", "astro"),
+            ("epoch_photometry", "phot"),
+        ):
+            try:
+                prod = gaia_client.fetch_epoch_product(eff_gid, ptype)  # type: ignore[arg-type]
+                if attr == "rv" and isinstance(prod, GaiaEpochRV):
+                    rv_p = prod
+                elif attr == "astro" and isinstance(prod, GaiaEpochAstrometry):
+                    astro_p = prod
+                elif attr == "phot" and isinstance(prod, GaiaEpochPhotometry):
+                    phot_p = prod
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+                reason = (
+                    f"Gaia DR4 DataLink transport timeout/error ({exc}); "
+                    "epoch RV/astrometry/photometry checks incomplete."
+                )
+                return rv_p, astro_p, phot_p, reason, [f"{reason} (source_id={eff_gid})"]
+            except Exception as exc:  # pylint: disable=broad-except
+                logging.debug("Gaia DataLink %s unavailable for %s: %s", ptype, eff_gid, exc)
+        return rv_p, astro_p, phot_p, None, []
+
+    def _fetch_tpf() -> tuple[Path | None, list[str]]:
+        if offline or not fetch_tpf or tess_client is None or sector <= 0:
+            return None, []
+        try:
+            return tess_client.fetch_tpf_path(tic_id=tic_id, sector=sector), []
+        except Exception as exc:  # pylint: disable=broad-except
+            return None, [f"TPF DIA fetch/parse failed for TIC {tic_id} S{sector}: {exc}"]
+
+    datalink_unavail_reason: str | None = None
+    if not offline and (gaia_client is not None or (fetch_tpf and tess_client is not None and sector > 0)):
+        with futures.ThreadPoolExecutor(max_workers=3) as pool:
+            f_nb = pool.submit(_fetch_neighbors)
+            f_dl = pool.submit(_fetch_datalink)
+            f_tpf = pool.submit(_fetch_tpf)
+
+            neighbors, queried_cone, nb_warns = f_nb.result()
+            epoch_rv, epoch_astro, epoch_phot, datalink_unavail_reason, dl_warns = f_dl.result()
+            tpf_path, tpf_warns = f_tpf.result()
+            warnings.extend(nb_warns)
+            warnings.extend(dl_warns)
+            warnings.extend(tpf_warns)
+
+        if star_cache is not None:
+            entry = star_cache.setdefault(int(tic_id), {})
+            if queried_cone is not None and not reuse_neighbors:
+                entry["neighbors"] = list(neighbors)
+                entry["neighbors_cone"] = float(queried_cone)
+                entry["neighbors_dm"] = float(needed_dm)
+                entry["neighbors_epoch"] = float(obs_epoch_jy)
+            if eff_gid is not None and not reuse_datalink and datalink_unavail_reason is None:
+                entry["datalink_fetched"] = True
+                entry["epoch_rv"] = epoch_rv
+                entry["epoch_astro"] = epoch_astro
+                entry["epoch_phot"] = epoch_phot
 
     tpf_cube = tpf_time = tpf_qual = diff_img = None
     target_col = 5.0
     target_row = 5.0
     nb_offsets: list[tuple[float, float]] | None = None
 
-    if not offline and fetch_tpf and tess_client is not None and sector > 0:
+    if tpf_path is not None:
         try:
-            tpf_path = tess_client.fetch_tpf_path(tic_id=tic_id, sector=sector)
-            if tpf_path is not None:
-                tpf_cube, tpf_time, tpf_qual, target_col, target_row, nb_offsets = read_tpf_cube_and_wcs(
-                    tpf_path, ra_deg=eff_ra, dec_deg=eff_dec, neighbors=neighbors
-                )
-                diff_img = compute_tpf_diff_image(
-                    tpf_cube, tpf_time, t0_btjd=t0_btjd, duration_hours=duration_hours, quality=tpf_qual
-                )
+            tpf_cube, tpf_time, tpf_qual, target_col, target_row, nb_offsets = read_tpf_cube_and_wcs(
+                tpf_path, ra_deg=eff_ra, dec_deg=eff_dec, neighbors=neighbors
+            )
+            diff_img = compute_tpf_diff_image(
+                tpf_cube, tpf_time, t0_btjd=t0_btjd, duration_hours=duration_hours, quality=tpf_qual
+            )
         except Exception as exc:  # pylint: disable=broad-except
             warnings.append(f"TPF DIA fetch/parse failed for TIC {tic_id} S{sector}: {exc}")
 
@@ -626,6 +724,7 @@ def gather_candidate_telemetry(
         diff_image=diff_img,
         neighbor_pixel_offsets=nb_offsets,
         host_summary=host_summary,
+        datalink_unavailable_reason=datalink_unavail_reason,
         warnings=warnings,
     )
 

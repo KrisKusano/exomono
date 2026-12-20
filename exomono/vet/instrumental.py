@@ -15,6 +15,7 @@ Implements deterministic falsification kill-switches:
 from __future__ import annotations
 
 from collections import defaultdict
+from concurrent import futures
 from typing import Mapping, Sequence
 
 import numpy as np
@@ -176,14 +177,22 @@ def check_asteroid_crossing(
             epochs_btjd = [t0_btjd - half_d, t0_btjd, t0_btjd + half_d]
         by_zone: dict[tuple[str, bool], SkyBoTMatch] = {}
         try:
-            for ep in epochs_btjd:
-                ep_matches = archive_client.query_skybot_asteroids(
+            def _query_ep(ep: float) -> list[SkyBoTMatch]:
+                return archive_client.query_skybot_asteroids(
                     ra_deg=ra_deg,
                     dec_deg=dec_deg,
                     epoch_jd=ep + BTJD_OFFSET,
                     aperture_radius_arcsec=aperture_radius_arcsec,
                     background_annulus_arcsec=background_annulus_arcsec,
                 )
+
+            if len(epochs_btjd) > 1:
+                with futures.ThreadPoolExecutor(max_workers=len(epochs_btjd)) as pool:
+                    all_ep_matches = list(pool.map(_query_ep, epochs_btjd))
+            else:
+                all_ep_matches = [_query_ep(epochs_btjd[0])]
+
+            for ep_matches in all_ep_matches:
                 for m in ep_matches:
                     key = (m.name, bool(m.in_background_annulus))
                     prev = by_zone.get(key)

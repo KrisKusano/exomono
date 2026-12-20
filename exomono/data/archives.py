@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import io
 import math
+import threading
 from typing import Any
 
 from absl import logging
@@ -182,12 +183,19 @@ class ArchiveClient:
         http_client: httpx.Client | None = None,
         scix_api_token: str = "",
         timeout_sec: float = 45.0,
+        max_concurrent_requests: int = 4,
     ) -> None:
         self._owns_client = http_client is None
         self._http = http_client or httpx.Client(timeout=timeout_sec)
         self._scix_token = scix_api_token
+        self._lock = threading.RLock()
+        self._semaphore = threading.Semaphore(max(1, int(max_concurrent_requests)))
         self._failed_simbad_urls: set[str] = set()
         self._vizier_tap_unreachable: bool = False
+        self._confirmed_planets_cache: dict[int, list[dict[str, Any]]] = {}
+        self._tois_cache: dict[int, list[dict[str, Any]]] = {}
+        self._exofop_ctois_cache: dict[int, list[dict[str, Any]]] = {}
+        self._vizier_cache: dict[tuple[str, float, float, float, int], list[dict[str, Any]]] = {}
 
     def close(self) -> None:
         if self._owns_client:
@@ -201,28 +209,43 @@ class ArchiveClient:
 
     def query_nasa_exoplanet_archive(self, adql: str) -> list[dict[str, Any]]:
         """Run a synchronous TAP ADQL query against the NASA Exoplanet Archive."""
-        resp = self._http.get(
-            NASA_EXOPLANET_TAP_URL,
-            params={"query": adql, "format": "json"},
-        )
-        resp.raise_for_status()
-        return list(resp.json())
+        with self._semaphore:
+            resp = self._http.get(
+                NASA_EXOPLANET_TAP_URL,
+                params={"query": adql, "format": "json"},
+            )
+            resp.raise_for_status()
+            return list(resp.json())
 
     def query_confirmed_planets_by_tic(self, tic_id: int) -> list[dict[str, Any]]:
+        key = int(tic_id)
+        with self._lock:
+            if key in self._confirmed_planets_cache:
+                return [dict(r) for r in self._confirmed_planets_cache[key]]
         adql = (
             "SELECT pl_name, hostname, ra, dec, pl_orbper, pl_tranmid, pl_rade, "
             "pl_bmassj, pl_orbeccen, tic_id "
-            f"FROM pscomppars WHERE tic_id = 'TIC {tic_id}'"
+            f"FROM pscomppars WHERE tic_id = 'TIC {key}'"
         )
-        return self.query_nasa_exoplanet_archive(adql)
+        rows = self.query_nasa_exoplanet_archive(adql)
+        with self._lock:
+            self._confirmed_planets_cache[key] = [dict(r) for r in rows]
+        return rows
 
     def query_tois_by_tic(self, tic_id: int) -> list[dict[str, Any]]:
+        key = int(tic_id)
+        with self._lock:
+            if key in self._tois_cache:
+                return [dict(r) for r in self._tois_cache[key]]
         adql = (
             "SELECT toi, tid, tfopwg_disp, pl_orbper, pl_tranmid, pl_trandurh, "
             "pl_trandep, pl_rade "
-            f"FROM toi WHERE tid = {tic_id}"
+            f"FROM toi WHERE tid = {key}"
         )
-        return self.query_nasa_exoplanet_archive(adql)
+        rows = self.query_nasa_exoplanet_archive(adql)
+        with self._lock:
+            self._tois_cache[key] = [dict(r) for r in rows]
+        return rows
 
     def query_simbad_otypes(
         self, ra_deg: float, dec_deg: float, radius_arcsec: float = 15.0
@@ -236,30 +259,34 @@ class ArchiveClient:
         )
         last_exc: Exception | None = None
         for url in SIMBAD_TAP_URLS:
-            if url in self._failed_simbad_urls:
-                continue
+            with self._lock:
+                if url in self._failed_simbad_urls:
+                    continue
             try:
-                resp = self._http.post(
-                    url,
-                    data={
-                        "REQUEST": "doQuery",
-                        "LANG": "ADQL",
-                        "FORMAT": "json",
-                        "QUERY": adql,
-                    },
-                )
-                resp.raise_for_status()
-                payload = resp.json()
+                with self._semaphore:
+                    resp = self._http.post(
+                        url,
+                        data={
+                            "REQUEST": "doQuery",
+                            "LANG": "ADQL",
+                            "FORMAT": "json",
+                            "QUERY": adql,
+                        },
+                    )
+                    resp.raise_for_status()
+                    payload = resp.json()
                 cols = [c["name"] for c in payload.get("metadata", [])]
                 return [dict(zip(cols, row)) for row in payload.get("data", [])]
             except httpx.HTTPStatusError as exc:
                 last_exc = exc
                 if exc.response.status_code == 404:
-                    self._failed_simbad_urls.add(url)
+                    with self._lock:
+                        self._failed_simbad_urls.add(url)
                 logging.warning("SIMBAD TAP query failed on %s: %s", url, exc)
             except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
                 last_exc = exc
-                self._failed_simbad_urls.add(url)
+                with self._lock:
+                    self._failed_simbad_urls.add(url)
                 logging.warning("SIMBAD TAP transport error on %s: %s", url, exc)
             except Exception as exc:  # pylint: disable=broad-except
                 last_exc = exc
@@ -277,32 +304,35 @@ class ArchiveClient:
         background_annulus_arcsec: float = 180.0,
     ) -> list[SkyBoTMatch]:
         """Query IMCCE SkyBoT for Solar System objects in aperture or background annulus."""
-        resp = self._http.get(
-            SKYBOT_CONE_URL,
-            params={
-                "-ep": f"{epoch_jd:.6f}",
-                "-ra": f"{ra_deg:.6f}",
-                "-dec": f"{dec_deg:.6f}",
-                "-rs": f"{background_annulus_arcsec:.1f}",
-                "-mime": "text",
-                "-output": "basic",
-                "-loc": "500",
-            },
-        )
-        resp.raise_for_status()
-        return parse_skybot_text(resp.text, aperture_radius_arcsec=aperture_radius_arcsec)
+        with self._semaphore:
+            resp = self._http.get(
+                SKYBOT_CONE_URL,
+                params={
+                    "-ep": f"{epoch_jd:.6f}",
+                    "-ra": f"{ra_deg:.6f}",
+                    "-dec": f"{dec_deg:.6f}",
+                    "-rs": f"{background_annulus_arcsec:.1f}",
+                    "-mime": "text",
+                    "-output": "basic",
+                    "-loc": "500",
+                },
+            )
+            resp.raise_for_status()
+            text = resp.text
+        return parse_skybot_text(text, aperture_radius_arcsec=aperture_radius_arcsec)
 
     def query_scix_bibcodes(self, query_str: str, rows: int = 10) -> list[str]:
         """Query NASA SciX / ADS for literature bibcodes (requires optional token)."""
         if not self._scix_token:
             return []
-        resp = self._http.get(
-            SCIX_SEARCH_URL,
-            headers={"Authorization": f"Bearer {self._scix_token}"},
-            params={"q": query_str, "fl": "bibcode", "rows": rows},
-        )
-        resp.raise_for_status()
-        docs = resp.json().get("response", {}).get("docs", [])
+        with self._semaphore:
+            resp = self._http.get(
+                SCIX_SEARCH_URL,
+                headers={"Authorization": f"Bearer {self._scix_token}"},
+                params={"q": query_str, "fl": "bibcode", "rows": rows},
+            )
+            resp.raise_for_status()
+            docs = resp.json().get("response", {}).get("docs", [])
         return [str(d["bibcode"]) for d in docs if "bibcode" in d]
 
     def query_vizier_cone(
@@ -314,6 +344,16 @@ class ArchiveClient:
         max_rows: int = 100,
     ) -> list[dict[str, Any]]:
         """Execute an ADQL cone query against VizieR TAP for `catalog_id`."""
+        v_key = (
+            str(catalog_id),
+            round(float(ra_deg), 4),
+            round(float(dec_deg), 4),
+            round(float(radius_arcsec), 1),
+            int(max_rows),
+        )
+        with self._lock:
+            if v_key in self._vizier_cache:
+                return [dict(r) for r in self._vizier_cache[v_key]]
         radius_deg = radius_arcsec / 3600.0
         coord_pairs = (
             ("RA_ICRS", "DE_ICRS")
@@ -332,25 +372,30 @@ class ArchiveClient:
                 f"WHERE 1=CONTAINS(POINT('ICRS', {ra_col}, {dec_col}), "
                 f"CIRCLE('ICRS', {ra_deg:.7f}, {dec_deg:.7f}, {radius_deg:.6f}))"
             )
-            if self._vizier_tap_unreachable:
-                break
+            with self._lock:
+                if self._vizier_tap_unreachable:
+                    break
             caller_read_t = getattr(self._http.timeout, "read", None)
             tap_timeout = min(float(caller_read_t), 6.0) if caller_read_t is not None else 6.0
             try:
-                resp = self._http.post(
-                    VIZIER_TAP_URL,
-                    data={
-                        "REQUEST": "doQuery",
-                        "LANG": "ADQL",
-                        "FORMAT": "json",
-                        "QUERY": adql,
-                    },
-                    timeout=tap_timeout,
-                )
-                resp.raise_for_status()
-                payload = resp.json()
+                with self._semaphore:
+                    resp = self._http.post(
+                        VIZIER_TAP_URL,
+                        data={
+                            "REQUEST": "doQuery",
+                            "LANG": "ADQL",
+                            "FORMAT": "json",
+                            "QUERY": adql,
+                        },
+                        timeout=tap_timeout,
+                    )
+                    resp.raise_for_status()
+                    payload = resp.json()
                 cols = [c["name"] for c in payload.get("metadata", [])]
-                return [dict(zip(cols, row)) for row in payload.get("data", [])]
+                rows = [dict(zip(cols, row)) for row in payload.get("data", [])]
+                with self._lock:
+                    self._vizier_cache[v_key] = [dict(r) for r in rows]
+                return rows
             except httpx.HTTPStatusError as exc:
                 last_exc = exc
                 if exc.response.status_code in (400, 404):
@@ -358,7 +403,8 @@ class ArchiveClient:
                 break
             except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
                 last_exc = exc
-                self._vizier_tap_unreachable = True
+                with self._lock:
+                    self._vizier_tap_unreachable = True
                 logging.warning("VizieR TAP failed on %s (%s): %s (switching to ASU fallback)", catalog_id, ra_col, exc)
                 break
             except Exception as exc:  # pylint: disable=broad-except
@@ -368,17 +414,21 @@ class ArchiveClient:
 
         # Fallback: VizieR Harvard ASU TSV cone search (handles CDS TAP outages).
         try:
-            resp = self._http.get(
-                VIZIER_ASU_FALLBACK_URL,
-                params={
-                    "-source": catalog_id,
-                    "-c": f"{ra_deg:.7f} {dec_deg:+.7f}",
-                    "-c.rs": f"{radius_arcsec:.2f}",
-                    "-out.max": str(int(max_rows)),
-                },
-            )
-            resp.raise_for_status()
-            return _parse_vizier_asu_tsv(resp.text)
+            with self._semaphore:
+                resp = self._http.get(
+                    VIZIER_ASU_FALLBACK_URL,
+                    params={
+                        "-source": catalog_id,
+                        "-c": f"{ra_deg:.7f} {dec_deg:+.7f}",
+                        "-c.rs": f"{radius_arcsec:.2f}",
+                        "-out.max": str(int(max_rows)),
+                    },
+                )
+                resp.raise_for_status()
+                rows = _parse_vizier_asu_tsv(resp.text)
+            with self._lock:
+                self._vizier_cache[v_key] = [dict(r) for r in rows]
+            return rows
         except Exception as exc:  # pylint: disable=broad-except
             if last_exc is not None:
                 raise last_exc from exc
@@ -386,14 +436,22 @@ class ArchiveClient:
 
     def query_exofop_ctois(self, tic_id: int) -> list[dict[str, Any]]:
         """Query ExoFOP-TESS target JSON endpoint for Community TOIs (CTOIs)."""
-        resp = self._http.get(
-            EXOFOP_TARGET_URL,
-            params={"id": str(int(tic_id)), "json": "1"},
-        )
-        resp.raise_for_status()
-        payload = resp.json()
+        key = int(tic_id)
+        with self._lock:
+            if key in self._exofop_ctois_cache:
+                return [dict(r) for r in self._exofop_ctois_cache[key]]
+        with self._semaphore:
+            resp = self._http.get(
+                EXOFOP_TARGET_URL,
+                params={"id": str(key), "json": "1"},
+            )
+            resp.raise_for_status()
+            payload = resp.json()
         ctois = payload.get("ctois") or []
-        return [dict(row) for row in ctois if isinstance(row, dict)]
+        rows = [dict(row) for row in ctois if isinstance(row, dict)]
+        with self._lock:
+            self._exofop_ctois_cache[key] = [dict(r) for r in rows]
+        return rows
 
     def query_binnenfeld26_matches(
         self,
@@ -485,15 +543,17 @@ class ArchiveClient:
 
         rows: list[dict[str, Any]] = []
         if norm_name == "ztf":
-            resp = self._http.get(
-                ZTF_LIGHTCURVE_URL,
-                params={
-                    "POS": f"CIRCLE {ra_deg:.6f} {dec_deg:.6f} {radius_arcsec / 3600.0:.6f}",
-                    "FORMAT": "CSV",
-                },
-            )
-            resp.raise_for_status()
-            rows = _parse_csv_rows(resp.text)
+            with self._semaphore:
+                resp = self._http.get(
+                    ZTF_LIGHTCURVE_URL,
+                    params={
+                        "POS": f"CIRCLE {ra_deg:.6f} {dec_deg:.6f} {radius_arcsec / 3600.0:.6f}",
+                        "FORMAT": "CSV",
+                    },
+                )
+                resp.raise_for_status()
+                text = resp.text
+            rows = _parse_csv_rows(text)
         elif norm_name in ("superwasp", "kelt", "hatnet"):
             table_map = {
                 "superwasp": "superwasp_ts",
@@ -513,29 +573,32 @@ class ArchiveClient:
                 f"POINT('ICRS', s_ra, s_dec), "
                 f"CIRCLE('ICRS', {ra_deg:.6f}, {dec_deg:.6f}, {radius_arcsec / 3600.0:.6f}))"
             )
-            resp = self._http.post(
-                ESO_TAP_URL,
-                data={"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "json", "QUERY": adql},
-            )
-            resp.raise_for_status()
-            payload = resp.json()
+            with self._semaphore:
+                resp = self._http.post(
+                    ESO_TAP_URL,
+                    data={"REQUEST": "doQuery", "LANG": "ADQL", "FORMAT": "json", "QUERY": adql},
+                )
+                resp.raise_for_status()
+                payload = resp.json()
             cols = [c["name"] for c in payload.get("metadata", [])]
             rows = [dict(zip(cols, r)) for r in payload.get("data", [])]
         elif norm_name in ("asas_sn", "asassn"):
-            resp = self._http.get(
-                ASASSN_SKYPATROL_URL,
-                params={"ra": f"{ra_deg:.6f}", "dec": f"{dec_deg:.6f}", "format": "json"},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+            with self._semaphore:
+                resp = self._http.get(
+                    ASASSN_SKYPATROL_URL,
+                    params={"ra": f"{ra_deg:.6f}", "dec": f"{dec_deg:.6f}", "format": "json"},
+                )
+                resp.raise_for_status()
+                data = resp.json()
             rows = data if isinstance(data, list) else data.get("data", [])
         elif norm_name in ("dasch_dr7", "dasch"):
-            resp = self._http.get(
-                DASCH_API_URL,
-                params={"ra": f"{ra_deg:.6f}", "dec": f"{dec_deg:.6f}", "radius": f"{radius_arcsec:.1f}"},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+            with self._semaphore:
+                resp = self._http.get(
+                    DASCH_API_URL,
+                    params={"ra": f"{ra_deg:.6f}", "dec": f"{dec_deg:.6f}", "radius": f"{radius_arcsec:.1f}"},
+                )
+                resp.raise_for_status()
+                data = resp.json()
             rows = data if isinstance(data, list) else data.get("data", [])
         else:
             raise ValueError(f"Unsupported archival light-curve survey: {survey_name}")

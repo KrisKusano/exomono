@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import sqlite3
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -152,17 +153,27 @@ class ExoMonoDB:
     def __init__(self, db_path: Path) -> None:
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self._db_path))
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            str(self._db_path),
+            timeout=30.0,
+            check_same_thread=False,
+        )
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA_SQL)
         self._conn.commit()
+
+    @property
+    def lock(self) -> threading.RLock:
+        return self._lock
 
     @property
     def connection(self) -> sqlite3.Connection:
         return self._conn
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     def __enter__(self) -> ExoMonoDB:
         return self
@@ -171,49 +182,51 @@ class ExoMonoDB:
         self.close()
 
     def upsert_target(self, target: TargetRecord) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO targets (
-                tic_id, gaia_dr4_source_id, ra_deg, dec_deg, tmag, gmag,
-                radius_rsun, mass_msun, teff_k, rho_star_cgs, ruwe,
-                sectors_observed_json, updated_utc
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(tic_id) DO UPDATE SET
-                gaia_dr4_source_id=excluded.gaia_dr4_source_id,
-                ra_deg=excluded.ra_deg,
-                dec_deg=excluded.dec_deg,
-                tmag=excluded.tmag,
-                gmag=excluded.gmag,
-                radius_rsun=excluded.radius_rsun,
-                mass_msun=excluded.mass_msun,
-                teff_k=excluded.teff_k,
-                rho_star_cgs=excluded.rho_star_cgs,
-                ruwe=excluded.ruwe,
-                sectors_observed_json=excluded.sectors_observed_json,
-                updated_utc=excluded.updated_utc
-            """,
-            (
-                target.tic_id,
-                target.gaia_dr4_source_id,
-                target.ra_deg,
-                target.dec_deg,
-                target.tmag,
-                target.gmag,
-                target.radius_rsun,
-                target.mass_msun,
-                target.teff_k,
-                target.rho_star_cgs,
-                target.ruwe,
-                json.dumps(target.sectors_observed),
-                _utc_now_iso(),
-            ),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO targets (
+                    tic_id, gaia_dr4_source_id, ra_deg, dec_deg, tmag, gmag,
+                    radius_rsun, mass_msun, teff_k, rho_star_cgs, ruwe,
+                    sectors_observed_json, updated_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(tic_id) DO UPDATE SET
+                    gaia_dr4_source_id=excluded.gaia_dr4_source_id,
+                    ra_deg=excluded.ra_deg,
+                    dec_deg=excluded.dec_deg,
+                    tmag=excluded.tmag,
+                    gmag=excluded.gmag,
+                    radius_rsun=excluded.radius_rsun,
+                    mass_msun=excluded.mass_msun,
+                    teff_k=excluded.teff_k,
+                    rho_star_cgs=excluded.rho_star_cgs,
+                    ruwe=excluded.ruwe,
+                    sectors_observed_json=excluded.sectors_observed_json,
+                    updated_utc=excluded.updated_utc
+                """,
+                (
+                    target.tic_id,
+                    target.gaia_dr4_source_id,
+                    target.ra_deg,
+                    target.dec_deg,
+                    target.tmag,
+                    target.gmag,
+                    target.radius_rsun,
+                    target.mass_msun,
+                    target.teff_k,
+                    target.rho_star_cgs,
+                    target.ruwe,
+                    json.dumps(target.sectors_observed),
+                    _utc_now_iso(),
+                ),
+            )
+            self._conn.commit()
 
     def get_target(self, tic_id: int) -> TargetRecord | None:
-        row = self._conn.execute(
-            "SELECT * FROM targets WHERE tic_id = ?", (tic_id,)
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM targets WHERE tic_id = ?", (tic_id,)
+            ).fetchone()
         if row is None:
             return None
         return TargetRecord(
@@ -238,50 +251,53 @@ class ExoMonoDB:
         config_hash: str,
         git_commit: str | None = None,
     ) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO runs (run_id, mode, config_hash, git_commit, created_utc)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (run_id, mode, config_hash, git_commit, _utc_now_iso()),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO runs (run_id, mode, config_hash, git_commit, created_utc)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (run_id, mode, config_hash, git_commit, _utc_now_iso()),
+            )
+            self._conn.commit()
 
     def insert_candidate(self, candidate: CandidateRecord) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO candidates (
-                candidate_id, run_id, tic_id, discovery_mode,
-                t0_btjd, duration_hours, depth_ppm, snr, sector, status,
-                created_utc
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                candidate.candidate_id,
-                candidate.run_id,
-                candidate.tic_id,
-                candidate.discovery_mode,
-                candidate.t0_btjd,
-                candidate.duration_hours,
-                candidate.depth_ppm,
-                candidate.snr,
-                candidate.sector,
-                candidate.status,
-                _utc_now_iso(),
-            ),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO candidates (
+                    candidate_id, run_id, tic_id, discovery_mode,
+                    t0_btjd, duration_hours, depth_ppm, snr, sector, status,
+                    created_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    candidate.candidate_id,
+                    candidate.run_id,
+                    candidate.tic_id,
+                    candidate.discovery_mode,
+                    candidate.t0_btjd,
+                    candidate.duration_hours,
+                    candidate.depth_ppm,
+                    candidate.snr,
+                    candidate.sector,
+                    candidate.status,
+                    _utc_now_iso(),
+                ),
+            )
+            self._conn.commit()
 
     def list_candidates(self, status: str | None = None) -> list[CandidateRecord]:
-        if status is None:
-            rows = self._conn.execute(
-                "SELECT * FROM candidates ORDER BY snr DESC"
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT * FROM candidates WHERE status = ? ORDER BY snr DESC",
-                (status,),
-            ).fetchall()
+        with self._lock:
+            if status is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM candidates ORDER BY snr DESC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM candidates WHERE status = ? ORDER BY snr DESC",
+                    (status,),
+                ).fetchall()
         return [
             CandidateRecord(
                 candidate_id=r["candidate_id"],
@@ -299,36 +315,38 @@ class ExoMonoDB:
         ]
 
     def record_vetting_result(self, result: VettingResultRecord) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO vetting_results (
-                candidate_id, check_name, status, score, metrics_json,
-                explanation, created_utc
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(candidate_id, check_name) DO UPDATE SET
-                status=excluded.status,
-                score=excluded.score,
-                metrics_json=excluded.metrics_json,
-                explanation=excluded.explanation,
-                created_utc=excluded.created_utc
-            """,
-            (
-                result.candidate_id,
-                result.check_name,
-                result.status,
-                result.score,
-                json.dumps(result.metrics, sort_keys=True),
-                result.explanation,
-                _utc_now_iso(),
-            ),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO vetting_results (
+                    candidate_id, check_name, status, score, metrics_json,
+                    explanation, created_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(candidate_id, check_name) DO UPDATE SET
+                    status=excluded.status,
+                    score=excluded.score,
+                    metrics_json=excluded.metrics_json,
+                    explanation=excluded.explanation,
+                    created_utc=excluded.created_utc
+                """,
+                (
+                    result.candidate_id,
+                    result.check_name,
+                    result.status,
+                    result.score,
+                    json.dumps(result.metrics, sort_keys=True),
+                    result.explanation,
+                    _utc_now_iso(),
+                ),
+            )
+            self._conn.commit()
 
     def get_vetting_results(self, candidate_id: str) -> list[VettingResultRecord]:
-        rows = self._conn.execute(
-            "SELECT * FROM vetting_results WHERE candidate_id = ? ORDER BY check_name",
-            (candidate_id,),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM vetting_results WHERE candidate_id = ? ORDER BY check_name",
+                (candidate_id,),
+            ).fetchall()
         return [
             VettingResultRecord(
                 candidate_id=r["candidate_id"],
@@ -342,20 +360,21 @@ class ExoMonoDB:
         ]
 
     def record_agent_review(self, review: AgentReviewRecord) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO agent_reviews (
-                candidate_id, reviewer_role, disposition, payload_json,
-                preregistration_sha256, created_utc
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                review.candidate_id,
-                review.reviewer_role,
-                review.disposition,
-                json.dumps(review.payload, sort_keys=True),
-                review.preregistration_sha256,
-                _utc_now_iso(),
-            ),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO agent_reviews (
+                    candidate_id, reviewer_role, disposition, payload_json,
+                    preregistration_sha256, created_utc
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    review.candidate_id,
+                    review.reviewer_role,
+                    review.disposition,
+                    json.dumps(review.payload, sort_keys=True),
+                    review.preregistration_sha256,
+                    _utc_now_iso(),
+                ),
+            )
+            self._conn.commit()
