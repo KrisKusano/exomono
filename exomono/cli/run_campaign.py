@@ -134,7 +134,8 @@ def execute_campaigns(
                     max_bytes=int(cfg.cache_max_gb * 1024**3),
                 )
                 t_cli = tess.TessClient(cache=cache)
-                for tgt in targets_b[:max_targets]:
+                # Cap engineering FAR/completeness calibration to 20 representative CVZ stars
+                for tgt in targets_b[: min(20, max_targets)]:
                     try:
                         lcs = t_cli.fetch_lightcurves(
                             tic_id=tgt.tic_id,
@@ -198,8 +199,10 @@ def execute_campaigns(
             output_dir=out_dir / "pilot_b",
             cfg=cfg,
             min_snr_blind=eng_rep.calibrated_min_snr_blind,
-            lc_fetcher=(lambda t: cached_lcs_by_tic.get(t.tic_id, [])) if not offline else None,
+            lc_fetcher=None,
             offline=offline,
+            fast_prefilter=fast_prefilter,
+            max_workers=max_workers,
         )
         results["pilot_b"] = {
             "n_targets_selected": len(targets_b),
