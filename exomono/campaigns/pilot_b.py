@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent import futures
 import datetime
 import json
 import math
@@ -24,6 +25,7 @@ from exomono.campaigns.pipeline_steps import (
     gather_candidate_telemetry,
     persist_vetting_results_for_candidate,
     render_candidate_dossier_bundle,
+    run_fast_prefilter_checks,
     run_vetting_gauntlet_for_candidate,
 )
 from exomono.constants import RHO_SUN_CGS
@@ -694,11 +696,14 @@ def run_scaled_ffi_sweep(
     gaia_client: gaia_dr4.GaiaDR4Client | None = None,
     archive_client: ArchiveClient | None = None,
     offline: bool = False,
+    fast_prefilter: bool = True,
+    max_workers: int = 1,
 ) -> PilotBSweepReport:
     """Stream QLP/TGLC light curves, apply real (camera, ccd) CCD coincidence check, vet, & build dossiers."""
     cfg = cfg or config.PipelineConfig()
     det_cfg, mf_cfg = pilot_b_extended_configs()
     eff_min_snr = float(min_snr_blind) if min_snr_blind is not None else float(mf_cfg.min_snr_blind)
+    eff_workers = max(1, int(max_workers))
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     dossier_dir = out_dir / "pilot_b_dossiers"
@@ -710,6 +715,8 @@ def run_scaled_ffi_sweep(
             tess.TessLightCurveData,
             detrend.DetrendResult,
             matched_filter.SingleTransitCandidate,
+            np.ndarray,
+            np.ndarray,
             np.ndarray,
             np.ndarray,
             np.ndarray,
@@ -737,73 +744,111 @@ def run_scaled_ffi_sweep(
         own_a = archive_client is None and not offline
         a_cli = archive_client or (ArchiveClient(timeout_sec=5.0) if own_a else None)
 
-        try:
-            for tgt in targets:
-                try:
-                    if lc_fetcher is not None:
-                        lcs = lc_fetcher(tgt)
-                    elif not offline and t_cli is not None:
-                        lcs = t_cli.fetch_lightcurves(
-                            tic_id=tgt.tic_id,
-                            authors=("QLP", "TGLC", "TESS-SPOC", "SPOC"),
-                            sectors=tgt.sectors[:4] if tgt.sectors else None,
-                        )
-                    else:
-                        lcs = []
-                except Exception as exc:  # pylint: disable=broad-except
-                    warnings.append(f"FFI fetch failed for TIC {tgt.tic_id}: {exc}")
-                    continue
-
-                for lc in lcs:
-                    raw_t = np.asarray(lc.time_btjd, dtype=float)
-                    raw_f = np.asarray(lc.flux, dtype=float)
-                    raw_fe = np.asarray(lc.flux_err, dtype=float)
-                    raw_q = (
-                        np.asarray(lc.quality, dtype=np.int64)
-                        if len(lc.quality) == len(raw_t)
-                        else np.zeros_like(raw_t, dtype=np.int64)
-                    )
-                    good = tess.quality_good_mask(raw_q) & np.isfinite(raw_t) & np.isfinite(raw_f)
-                    if int(np.sum(good)) < 30:
-                        continue
-                    n_lcs_scanned += 1
-                    f_good = raw_f[good]
-                    fe_good = raw_fe[good]
-                    q_good = raw_q[good]
-                    sap_bkg_g = np.asarray(lc.sap_bkg, dtype=float)[good] if len(lc.sap_bkg) == len(raw_t) else None
-                    pos1_g = np.asarray(lc.pos_corr1, dtype=float)[good] if len(lc.pos_corr1) == len(raw_t) else None
-                    pos2_g = np.asarray(lc.pos_corr2, dtype=float)[good] if len(lc.pos_corr2) == len(raw_t) else None
-
-                    det = detrend.detrend_lightcurve(raw_t[good], f_good, cfg=det_cfg)
-                    hits = matched_filter.scan_single_transits(
-                        det.time_btjd,
-                        det.detrended_flux,
-                        cfg=mf_cfg,
+        def _scan_one_target(tgt: ModeBTarget):
+            local_warns: list[str] = []
+            local_dets = []
+            local_ccd = []
+            local_lcs = 0
+            try:
+                if lc_fetcher is not None:
+                    lcs = lc_fetcher(tgt)
+                elif not offline and t_cli is not None:
+                    lcs = t_cli.fetch_lightcurves(
                         tic_id=tgt.tic_id,
-                        sector=lc.sector,
-                        min_snr=eff_min_snr,
+                        authors=("QLP", "TGLC", "TESS-SPOC", "SPOC"),
+                        sectors=tgt.sectors[:4] if tgt.sectors else None,
                     )
-                    cam_id, ccd_id = _resolve_sector_camera_ccd(tgt, lc.sector, vis_cache, pred_fn)
-                    for hit in hits[:2]:
-                        ccd_events.append(
-                            instrumental.CcdEvent(
-                                tic_id=tgt.tic_id,
-                                sector=lc.sector,
-                                camera=cam_id,
-                                ccd=ccd_id,
-                                t0_btjd=hit.t0_btjd,
-                                duration_hours=hit.duration_hours,
-                            )
+                else:
+                    lcs = []
+            except Exception as exc:  # pylint: disable=broad-except
+                local_warns.append(f"FFI fetch failed for TIC {tgt.tic_id}: {exc}")
+                return local_lcs, local_dets, local_ccd, local_warns
+
+            local_vis: dict[int, list[tess.TessSectorVisibility]] = {}
+            for lc in lcs:
+                raw_t = np.asarray(lc.time_btjd, dtype=float)
+                raw_f = np.asarray(lc.flux, dtype=float)
+                raw_fe = np.asarray(lc.flux_err, dtype=float)
+                raw_q = (
+                    np.asarray(lc.quality, dtype=np.int64)
+                    if len(lc.quality) == len(raw_t)
+                    else np.zeros_like(raw_t, dtype=np.int64)
+                )
+                good = tess.quality_good_mask(raw_q) & np.isfinite(raw_t) & np.isfinite(raw_f)
+                if int(np.sum(good)) < 30:
+                    continue
+                local_lcs += 1
+                f_good = raw_f[good]
+                fe_good = raw_fe[good]
+                q_good = raw_q[good]
+                sap_bkg_g = np.asarray(lc.sap_bkg, dtype=float)[good] if len(lc.sap_bkg) == len(raw_t) else None
+                pos1_g = np.asarray(lc.pos_corr1, dtype=float)[good] if len(lc.pos_corr1) == len(raw_t) else None
+                pos2_g = np.asarray(lc.pos_corr2, dtype=float)[good] if len(lc.pos_corr2) == len(raw_t) else None
+
+                det = detrend.detrend_lightcurve(raw_t[good], f_good, cfg=det_cfg)
+                hits = matched_filter.scan_single_transits(
+                    det.time_btjd,
+                    det.detrended_flux,
+                    cfg=mf_cfg,
+                    tic_id=tgt.tic_id,
+                    sector=lc.sector,
+                    min_snr=eff_min_snr,
+                )
+                cam_id, ccd_id = _resolve_sector_camera_ccd(tgt, lc.sector, local_vis, pred_fn)
+                for hit in hits[:2]:
+                    local_ccd.append(
+                        instrumental.CcdEvent(
+                            tic_id=tgt.tic_id,
+                            sector=lc.sector,
+                            camera=cam_id,
+                            ccd=ccd_id,
+                            t0_btjd=hit.t0_btjd,
+                            duration_hours=hit.duration_hours,
                         )
-                        raw_detections.append(
-                            (tgt, lc, det, hit, f_good, fe_good, q_good, sap_bkg_g, pos1_g, pos2_g, cam_id, ccd_id)
-                        )
+                    )
+                    local_dets.append(
+                        (tgt, lc, det, hit, raw_t, raw_q, f_good, fe_good, q_good, sap_bkg_g, pos1_g, pos2_g, cam_id, ccd_id)
+                    )
+            return local_lcs, local_dets, local_ccd, local_warns
+
+        try:
+            if eff_workers <= 1:
+                for idx_t, tgt in enumerate(targets, start=1):
+                    ll, ld, lc_ev, lw = _scan_one_target(tgt)
+                    n_lcs_scanned += ll
+                    raw_detections.extend(ld)
+                    ccd_events.extend(lc_ev)
+                    warnings.extend(lw)
+                    if idx_t % 50 == 0 or idx_t == len(targets):
+                        print(f"[Mode B scan {idx_t}/{len(targets)}] lcs={n_lcs_scanned} raw_hits={len(raw_detections)}", flush=True)
+            else:
+                with futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                    fut_map = {pool.submit(_scan_one_target, tgt): idx_t for idx_t, tgt in enumerate(targets)}
+                    ordered_scan: dict[int, tuple[int, list, list, list[str]]] = {}
+                    done_n = 0
+                    for fut in futures.as_completed(fut_map):
+                        idx_t = fut_map[fut]
+                        ordered_scan[idx_t] = fut.result()
+                        done_n += 1
+                        if done_n % 50 == 0 or done_n == len(targets):
+                            tot_l = sum(v[0] for v in ordered_scan.values())
+                            tot_h = sum(len(v[1]) for v in ordered_scan.values())
+                            print(f"[Mode B scan {done_n}/{len(targets)}] lcs={tot_l} raw_hits={tot_h}", flush=True)
+                    for idx_t in range(len(targets)):
+                        ll, ld, lc_ev, lw = ordered_scan[idx_t]
+                        n_lcs_scanned += ll
+                        raw_detections.extend(ld)
+                        ccd_events.extend(lc_ev)
+                        warnings.extend(lw)
 
             cand_out: list[PilotBSweepCandidate] = []
             triage_entries: list[tuple[DossierData, str]] = []
+            survivor_packets: list[dict[str, Any]] = []
             n_ccd_filtered = 0
+            n_prefiltered = 0
 
-            for tgt, lc, det, hit, f_good, fe_good, q_good, sap_bkg_g, pos1_g, pos2_g, cam_id, ccd_id in raw_detections:
+            def _vet_one_detection(item):
+                tgt, lc, det, hit, raw_t, raw_q, f_good, fe_good, q_good, sap_bkg_g, pos1_g, pos2_g, cam_id, ccd_id = item
                 ccd_chk = instrumental.check_ccd_coincidence(
                     t0_btjd=hit.t0_btjd,
                     sector=lc.sector,
@@ -813,10 +858,36 @@ def run_scaled_ffi_sweep(
                     target_tic_id=tgt.tic_id,
                 )
                 is_ccd_coincident = ccd_chk.status == "FAIL"
-                if is_ccd_coincident:
-                    n_ccd_filtered += 1
-
                 cand_id = f"modeb_tic{tgt.tic_id}_s{lc.sector}_t{hit.t0_btjd:.2f}"
+                med_f = float(np.nanmedian(f_good))
+                fe_norm = (fe_good / med_f) if med_f > 0 else fe_good
+
+                if fast_prefilter:
+                    pre_checks, pre_status = run_fast_prefilter_checks(
+                        t0_btjd=hit.t0_btjd,
+                        duration_hours=hit.duration_hours,
+                        depth_ppm=hit.depth_ppm,
+                        time_btjd=det.time_btjd,
+                        flux=det.detrended_flux,
+                        quality=q_good,
+                        raw_time_btjd=raw_t,
+                        raw_quality=raw_q,
+                        sap_bkg=sap_bkg_g,
+                        pos_corr1=pos1_g,
+                        pos_corr2=pos2_g,
+                        ccd_events=ccd_events,
+                        tic_id=tgt.tic_id,
+                        sector=lc.sector,
+                        camera=cam_id,
+                        ccd=ccd_id,
+                        host_radius_rsun=tgt.radius_rsun,
+                        cfg=cfg,
+                    )
+                    if pre_status == "FAIL" or is_ccd_coincident:
+                        if is_ccd_coincident and all(c.name != "ccd_coincidence" for c in pre_checks):
+                            pre_checks = list(pre_checks) + [ccd_chk]
+                        return ("prefiltered", cand_id, tgt, lc, det, hit, is_ccd_coincident, pre_checks, None, None, None, f_good, fe_norm, q_good)
+
                 telemetry = gather_candidate_telemetry(
                     tic_id=tgt.tic_id,
                     ra_deg=tgt.ra_deg,
@@ -839,10 +910,6 @@ def run_scaled_ffi_sweep(
                     offline=offline,
                     fetch_tpf=(not is_ccd_coincident),
                 )
-                warnings.extend(telemetry.warnings)
-
-                med_f = float(np.nanmedian(f_good))
-                fe_norm = (fe_good / med_f) if med_f > 0 else fe_good
                 vet_results, post = run_vetting_gauntlet_for_candidate(
                     tic_id=tgt.tic_id,
                     t0_btjd=hit.t0_btjd,
@@ -888,6 +955,73 @@ def run_scaled_ffi_sweep(
                     has_high_res_imaging=telemetry.has_high_res_imaging,
                     cfg=cfg,
                 )
+                return ("vetted", cand_id, tgt, lc, det, hit, is_ccd_coincident, vet_results, telemetry, post, None, f_good, fe_norm, q_good)
+
+            if eff_workers <= 1:
+                vet_outputs = [_vet_one_detection(it) for it in raw_detections]
+            else:
+                vet_outputs_map: dict[int, Any] = {}
+                with futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                    vfut_map = {pool.submit(_vet_one_detection, it): idx_d for idx_d, it in enumerate(raw_detections)}
+                    vdone = 0
+                    for fut in futures.as_completed(vfut_map):
+                        idx_d = vfut_map[fut]
+                        try:
+                            vet_outputs_map[idx_d] = fut.result()
+                        except Exception as exc:  # pylint: disable=broad-except
+                            warnings.append(f"Pilot B vetting failed for detection {idx_d}: {exc}")
+                        vdone += 1
+                        if vdone % 25 == 0 or vdone == len(raw_detections):
+                            print(f"[Mode B vet {vdone}/{len(raw_detections)}]", flush=True)
+                vet_outputs = [vet_outputs_map[i] for i in sorted(vet_outputs_map)]
+
+            for kind, cand_id, tgt, lc, det, hit, is_ccd_coincident, vet_results, telemetry, post, _unused, f_good, fe_norm, q_good in vet_outputs:
+                if is_ccd_coincident:
+                    n_ccd_filtered += 1
+                cam_id, ccd_id = _resolve_sector_camera_ccd(tgt, lc.sector, vis_cache, pred_fn)
+                if kind == "prefiltered":
+                    n_prefiltered += 1
+                    agg = persist_vetting_results_for_candidate(
+                        store=store,
+                        candidate_id=cand_id,
+                        tic_id=tgt.tic_id,
+                        t0_btjd=hit.t0_btjd,
+                        duration_hours=hit.duration_hours,
+                        depth_ppm=hit.depth_ppm,
+                        sector=lc.sector,
+                        results=vet_results,
+                        ra_deg=tgt.ra_deg,
+                        dec_deg=tgt.dec_deg,
+                        tmag=tgt.tmag,
+                        host_radius_rsun=tgt.radius_rsun,
+                        host_mass_msun=tgt.mass_msun,
+                        rho_star_cgs=tgt.rho_star_cgs,
+                        gaia_source_id=tgt.gaia_source_id,
+                        run_id="pilot_b",
+                        discovery_mode="mode_b_blind",
+                        config_hash=cfg.config_hash(),
+                        snr=hit.snr_red,
+                    )
+                    cand_out.append(
+                        PilotBSweepCandidate(
+                            candidate_id=cand_id,
+                            tic_id=tgt.tic_id,
+                            sector=lc.sector,
+                            camera=cam_id,
+                            ccd=ccd_id,
+                            t0_btjd=hit.t0_btjd,
+                            duration_hours=hit.duration_hours,
+                            depth_ppm=hit.depth_ppm,
+                            snr_red=hit.snr_red,
+                            ccd_coincident=is_ccd_coincident,
+                            aggregate_vetting_status=agg,
+                            skeptic_disposition="REJECT",
+                            dossier_html_path=None,
+                        )
+                    )
+                    continue
+
+                warnings.extend(telemetry.warnings)
                 agg = persist_vetting_results_for_candidate(
                     store=store,
                     candidate_id=cand_id,
@@ -934,6 +1068,8 @@ def run_scaled_ffi_sweep(
                     sector=lc.sector,
                     run_id="pilot_b",
                 )
+                if agg != "FAIL":
+                    survivor_packets.append(pkt.model_dump(mode="json"))
                 dossier_obj = DossierData(
                     candidate_id=cand_id,
                     tic_id=tgt.tic_id,
@@ -996,6 +1132,10 @@ def run_scaled_ffi_sweep(
 
             if triage_entries:
                 build_triage_index_html(triage_entries, dossier_dir / "index.html")
+            (out_dir / "pilot_b_survivor_packets.json").write_text(
+                json.dumps(survivor_packets, indent=2) + "\n",
+                encoding="utf-8",
+            )
         finally:
             if own_g and g_cli is not None:
                 g_cli.close()
