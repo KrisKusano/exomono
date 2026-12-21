@@ -28,6 +28,9 @@ def default_vetting_thresholds() -> dict[str, MetricValue]:
         "secondary_warn_snr": 4.0,
         "secondary_fail_snr": 6.0,
         "min_logg_dwarf": 3.5,
+        "min_vetting_snr_red": 6.5,
+        "max_intransit_gap_frac": 0.35,
+        "rotation_amp_to_depth_fail": 0.60,
     }
 
 
@@ -47,6 +50,10 @@ class SkepticPacket(BaseModel):
     thresholds: dict[str, MetricValue] = Field(default_factory=default_vetting_thresholds)
     aggregate_deterministic_status: CheckStatus = "PASS"
     chromaticity_summary: dict[str, float] = Field(default_factory=dict)
+    four_panel_png_path: str | None = Field(
+        default=None,
+        description="Optional path to a blinded 4-panel diagnostic PNG for multimodal Skeptic review.",
+    )
 
     @model_validator(mode="after")
     def _populate_derived_maps(self) -> SkepticPacket:
@@ -106,6 +113,7 @@ def build_skeptic_packet(
     discovery_mode: str = "mode_b_blind",
     thresholds: dict[str, MetricValue] | None = None,
     chromaticity_summary: dict[str, float] | None = None,
+    four_panel_png_path: str | None = None,
 ) -> SkepticPacket:
     """Construct a blinded `SkepticPacket` with zero Proposer narrative."""
     host_tag = blinded_host_id or blind_host_id(tic_id_for_blinding or candidate_id)
@@ -124,6 +132,7 @@ def build_skeptic_packet(
         check_results=list(check_results),
         thresholds=merged_thresh,
         chromaticity_summary=dict(chromaticity_summary or {}),
+        four_panel_png_path=four_panel_png_path,
     )
 
 

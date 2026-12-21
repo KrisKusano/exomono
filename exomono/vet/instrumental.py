@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from concurrent import futures
+import math
 from typing import Mapping, Sequence
 
 import numpy as np
@@ -625,6 +626,464 @@ def check_multi_aperture_depth(
             "max_depth_ppm": float(max_depth),
             "depth_ratio": float(depth_ratio) if np.isfinite(depth_ratio) else None,
             "crowdsap_applied": float(crowdsap) if apply_crowdsap else None,
+        },
+        explanation=explanation,
+    )
+
+
+def check_gap_and_ramp(
+    time_btjd: Sequence[float] | np.ndarray,
+    t0_btjd: float,
+    duration_hours: float,
+    depth_ppm: float,
+    raw_flux: Sequence[float] | np.ndarray | None = None,
+    raw_time_btjd: Sequence[float] | np.ndarray | None = None,
+    raw_quality: Sequence[int] | np.ndarray | None = None,
+    cfg: config.VettingConfig | None = None,
+) -> CheckResult:
+    """Guard against ingress/egress data gaps and post-downlink thermal ramps.
+
+    Catches artifacts such as dips sitting immediately after a TESS downlink gap
+    on a steep thermal ramp or truncated by a multi-hour gap overlapping ingress
+    or egress (often accompanied by momentum dumps at the gap boundary).
+    """
+    cfg = cfg or config.VettingConfig()
+    t = np.asarray(time_btjd, dtype=float)
+    valid_t = np.isfinite(t)
+    if int(np.sum(valid_t)) < 5:
+        return CheckResult(
+            name="gap_and_ramp",
+            status="WARN",
+            score=0.5,
+            metrics={
+                "max_intransit_gap_days": None,
+                "max_intransit_gap_frac": None,
+                "ingress_coverage": None,
+                "egress_coverage": None,
+                "post_downlink_days": None,
+                "ramp_to_depth_ratio": None,
+                "desat_on_gap": False,
+            },
+            explanation="Insufficient finite timestamps for gap/ramp vetting.",
+        )
+
+    idx_valid = np.flatnonzero(valid_t)
+    order = idx_valid[np.argsort(t[idx_valid])]
+    t_sorted = t[order]
+
+    dur_days = max(float(duration_hours) / 24.0, 1.0 / 24.0)
+    half_dur = 0.5 * dur_days
+    t_start = float(t0_btjd) - half_dur
+    t_end = float(t0_btjd) + half_dur
+
+    dt = np.diff(t_sorted)
+    short_dt = dt[(dt > 0.0) & (dt < 0.25)]
+    cadence_days = float(np.median(short_dt)) if short_dt.size > 0 else (1.0 / 48.0)
+
+    # 1. Data gaps overlapping the transit interval [t_start, t_end].
+    t_left = t_sorted[:-1]
+    t_right = t_sorted[1:]
+    ov_mask = (t_right > t_start) & (t_left < t_end)
+    if np.any(ov_mask):
+        ov_indices = np.flatnonzero(ov_mask)
+        best_ov = int(ov_indices[int(np.argmax(dt[ov_indices]))])
+        max_gap_days = float(dt[best_ov])
+        max_gap_start = float(t_left[best_ov])
+        max_gap_end = float(t_right[best_ov])
+    else:
+        max_gap_days = 0.0
+        max_gap_start = float("nan")
+        max_gap_end = float("nan")
+    max_gap_frac = float(max_gap_days / dur_days)
+
+    # Ingress [t_start, t_start + 0.30 * dur_days] and egress [t_end - 0.30 * dur_days, t_end] coverage.
+    edge_span = 0.30 * dur_days
+    expected_edge_pts = edge_span / max(cadence_days, 1e-5)
+    n_ing = int(np.sum((t_sorted >= t_start) & (t_sorted <= t_start + edge_span)))
+    n_eg = int(np.sum((t_sorted >= t_end - edge_span) & (t_sorted <= t_end)))
+    ingress_cov = float(min(1.0, n_ing / max(expected_edge_pts, 1.0)))
+    egress_cov = float(min(1.0, n_eg / max(expected_edge_pts, 1.0)))
+    min_edge_cov = min(ingress_cov, egress_cov)
+
+    # Check if a raw momentum dump (Bit 6) fired directly inside/adjacent to an in-transit gap.
+    desat_on_gap = False
+    if raw_quality is not None and max_gap_days >= cfg.min_gap_days and np.isfinite(max_gap_start):
+        tq_arr = (
+            np.asarray(raw_time_btjd, dtype=float)
+            if raw_time_btjd is not None
+            else t
+        )
+        rq_arr = np.asarray(raw_quality, dtype=np.int64)
+        if rq_arr.size == tq_arr.size:
+            desat_t = tq_arr[np.isfinite(tq_arr) & ((rq_arr & FLAG_DESAT) != 0)]
+            if desat_t.size > 0:
+                desat_on_gap = bool(
+                    np.any((desat_t >= max_gap_start - 0.10) & (desat_t <= max_gap_end + 0.10))
+                )
+
+    # 2. Proximity to major downlink/orbit gaps (>= cfg.downlink_gap_days) & local raw-flux ramp.
+    dl_indices = np.flatnonzero(dt >= cfg.downlink_gap_days)
+    post_downlink_days: float | None = None
+    pre_downlink_days: float | None = None
+    seg_start = float("-inf")
+    seg_end = float("inf")
+    for gi in dl_indices:
+        gap_end = float(t_right[gi])
+        gap_start = float(t_left[gi])
+        if gap_end <= t0_btjd:
+            d_post = float(t0_btjd - gap_end)
+            if post_downlink_days is None or d_post < post_downlink_days:
+                post_downlink_days = d_post
+                seg_start = gap_end
+        if gap_start >= t0_btjd:
+            d_pre = float(gap_start - t0_btjd)
+            if pre_downlink_days is None or d_pre < pre_downlink_days:
+                pre_downlink_days = d_pre
+                seg_end = gap_start
+
+    min_downlink_days: float | None = None
+    if post_downlink_days is not None and pre_downlink_days is not None:
+        min_downlink_days = min(post_downlink_days, pre_downlink_days)
+    elif post_downlink_days is not None:
+        min_downlink_days = post_downlink_days
+    elif pre_downlink_days is not None:
+        min_downlink_days = pre_downlink_days
+
+    ramp_slope_ppm_per_day: float | None = None
+    ramp_to_depth_ratio: float | None = None
+    if raw_flux is not None and len(raw_flux) == len(t):
+        f_sorted = np.asarray(raw_flux, dtype=float)[order]
+        f_pos = np.isfinite(f_sorted) & (f_sorted > 0.0)
+        if int(np.sum(f_pos)) >= 10:
+            med_f = float(np.median(f_sorted[f_pos]))
+            if med_f > 0.0:
+                f_norm = f_sorted / med_f
+                # Stay strictly within the same continuous orbit segment [seg_start, seg_end]
+                # so inter-orbit flux step offsets across downlink gaps never masquerade as ramps.
+                loc_oot = (
+                    f_pos
+                    & (t_sorted >= seg_start)
+                    & (t_sorted <= seg_end)
+                    & (np.abs(t_sorted - t0_btjd) > 0.75 * dur_days)
+                    & (np.abs(t_sorted - t0_btjd) <= max(1.5, 2.0 * dur_days))
+                )
+                if int(np.sum(loc_oot)) >= 6:
+                    x_loc = t_sorted[loc_oot] - float(t0_btjd)
+                    y_loc = f_norm[loc_oot]
+                    # Robust 4-sigma MAD clip so isolated flares/cosmic rays do not bias the ramp slope.
+                    y_med = float(np.median(y_loc))
+                    y_mad = 1.4826 * float(np.median(np.abs(y_loc - y_med)))
+                    clip_thresh = 4.0 * y_mad if y_mad > 0.0 else 1e-6
+                    inlier = np.abs(y_loc - y_med) <= clip_thresh
+                    if int(np.sum(inlier)) >= 6:
+                        x_loc = x_loc[inlier]
+                        y_loc = y_loc[inlier]
+                    if float(np.ptp(x_loc)) > 0.1:
+                        slope_val = float(np.polyfit(x_loc, y_loc, 1)[0])
+                        ramp_slope_ppm_per_day = float(slope_val * 1e6)
+                        depth_frac = max(float(depth_ppm) * 1e-6, 1e-6)
+                        ramp_to_depth_ratio = float(abs(slope_val) * dur_days / depth_frac)
+
+    reasons: list[str] = []
+    sub_statuses: list[CheckStatus] = []
+
+    if max_gap_days >= cfg.min_gap_days and max_gap_frac >= cfg.max_intransit_gap_frac_fail:
+        sub_statuses.append("FAIL")
+        reasons.append(
+            f"data gap ({max_gap_days:.2f} d = {100.0 * max_gap_frac:.0f}% of T14) overlaps transit/egress"
+        )
+    elif max_gap_days >= cfg.min_gap_days and max_gap_frac >= cfg.max_intransit_gap_frac_warn:
+        sub_statuses.append("WARN")
+        reasons.append(
+            f"moderate data gap ({max_gap_days:.2f} d = {100.0 * max_gap_frac:.0f}% of T14) overlaps transit"
+        )
+
+    if expected_edge_pts >= 3.0 and min_edge_cov < 0.30:
+        sub_statuses.append("FAIL")
+        reasons.append(
+            f"ingress/egress missing (ingress_cov={ingress_cov:.2f}, egress_cov={egress_cov:.2f})"
+        )
+    elif expected_edge_pts >= 3.0 and min_edge_cov < 0.60:
+        sub_statuses.append("WARN")
+        reasons.append(
+            f"incomplete ingress/egress coverage (ingress_cov={ingress_cov:.2f}, egress_cov={egress_cov:.2f})"
+        )
+
+    if desat_on_gap:
+        sub_statuses.append("FAIL")
+        reasons.append(
+            f"momentum dump (Bit 6) fired directly at/inside {max_gap_days:.2f} d transit gap"
+        )
+
+    near_downlink = (
+        min_downlink_days is not None and min_downlink_days <= cfg.post_downlink_buffer_days
+    )
+    if near_downlink:
+        if (
+            ramp_to_depth_ratio is not None
+            and ramp_to_depth_ratio >= cfg.post_downlink_ramp_to_depth_fail
+        ):
+            sub_statuses.append("FAIL")
+            reasons.append(
+                f"post-downlink thermal ramp ({min_downlink_days:.2f} d from downlink gap, "
+                f"ramp/depth={ramp_to_depth_ratio:.2f})"
+            )
+        elif max_gap_days >= cfg.min_gap_days and max_gap_frac >= cfg.max_intransit_gap_frac_warn:
+            sub_statuses.append("FAIL")
+            reasons.append(
+                f"transit sits {min_downlink_days:.2f} d from downlink gap with {max_gap_days:.2f} d in-transit gap"
+            )
+        elif (
+            ramp_to_depth_ratio is not None
+            and ramp_to_depth_ratio >= cfg.post_downlink_ramp_to_depth_warn
+        ):
+            sub_statuses.append("WARN")
+            reasons.append(
+                f"moderate post-downlink slope ({min_downlink_days:.2f} d from downlink gap, "
+                f"ramp/depth={ramp_to_depth_ratio:.2f})"
+            )
+
+    if "FAIL" in sub_statuses:
+        status: CheckStatus = "FAIL"
+        score = 0.0
+    elif "WARN" in sub_statuses:
+        status = "WARN"
+        score = 0.5
+    else:
+        status = "PASS"
+        score = 1.0
+
+    explanation = (
+        "; ".join(reasons)
+        if reasons
+        else (
+            f"Clean ingress/egress continuity (max_gap={max_gap_days:.3f} d, "
+            f"ing_cov={ingress_cov:.2f}, eg_cov={egress_cov:.2f})."
+        )
+    )
+
+    return CheckResult(
+        name="gap_and_ramp",
+        status=status,
+        score=score,
+        metrics={
+            "max_intransit_gap_days": float(max_gap_days),
+            "max_intransit_gap_frac": float(max_gap_frac),
+            "ingress_coverage": float(ingress_cov),
+            "egress_coverage": float(egress_cov),
+            "post_downlink_days": float(post_downlink_days) if post_downlink_days is not None else None,
+            "min_downlink_days": float(min_downlink_days) if min_downlink_days is not None else None,
+            "ramp_slope_ppm_per_day": ramp_slope_ppm_per_day,
+            "ramp_to_depth_ratio": ramp_to_depth_ratio,
+            "desat_on_gap": bool(desat_on_gap),
+        },
+        explanation=explanation,
+    )
+
+
+def check_red_noise_snr(
+    time_btjd: Sequence[float] | np.ndarray,
+    detrended_flux: Sequence[float] | np.ndarray,
+    t0_btjd: float,
+    duration_hours: float,
+    flux_err: Sequence[float] | np.ndarray | None = None,
+    reported_snr_red: float | None = None,
+    cfg: config.VettingConfig | None = None,
+) -> CheckResult:
+    """Verify red-noise-calibrated SNR (Pont et al. 2006) against minimum vetting floor.
+
+    Computes the wing-subtracted transit depth and empirical out-of-transit
+    box-depth scatter `beta_red` at `duration_hours`, catching marginal ~5-sigma
+    correlated red-noise fluctuations that can survive targeted Mode A searches.
+    """
+    cfg = cfg or config.VettingConfig()
+    t = np.asarray(time_btjd, dtype=float)
+    f = np.asarray(detrended_flux, dtype=float)
+    valid = np.isfinite(t) & np.isfinite(f)
+    if flux_err is not None and len(flux_err) == len(t):
+        fe = np.asarray(flux_err, dtype=float)
+        valid &= np.isfinite(fe) & (fe > 0.0)
+        t, f, fe = t[valid], f[valid], fe[valid]
+    else:
+        t, f = t[valid], f[valid]
+        df_p2p = np.diff(f) if f.size >= 5 else np.array([1e-3])
+        sig_p2p = (
+            1.4826 * float(np.median(np.abs(df_p2p - np.median(df_p2p)))) / math.sqrt(2.0)
+            if df_p2p.size >= 4
+            else 1e-3
+        )
+        fe = np.full_like(f, max(sig_p2p, 1e-5))
+
+    order = np.argsort(t)
+    t, f, fe = t[order], f[order], fe[order]
+
+    dur_days = max(float(duration_hours) / 24.0, 1.0 / 24.0)
+    half_d = 0.5 * dur_days
+
+    local_snr_white: float | None = None
+    local_snr_red: float | None = None
+    beta_red: float = 1.0
+
+    in_mask = np.abs(t - t0_btjd) <= half_d
+    lw_mask = (t >= t0_btjd - 1.5 * dur_days) & (t < t0_btjd - half_d)
+    rw_mask = (t > t0_btjd + half_d) & (t <= t0_btjd + 1.5 * dur_days)
+
+    def _trap_weights(dt_abs: np.ndarray) -> np.ndarray:
+        tau = 0.15 * dur_days
+        half_flat = max(0.0, half_d - tau)
+        w_t = np.zeros_like(dt_abs, dtype=float)
+        w_t[dt_abs <= half_flat] = 1.0
+        in_sl = (dt_abs > half_flat) & (dt_abs < half_d)
+        w_t[in_sl] = (half_d - dt_abs[in_sl]) / max(tau, 1e-9)
+        return w_t
+
+    if int(np.sum(in_mask)) >= 3 and int(np.sum(lw_mask)) >= 3 and int(np.sum(rw_mask)) >= 3:
+        fl = float(np.median(f[lw_mask]))
+        fr = float(np.median(f[rw_mask]))
+        tl = float(np.median(t[lw_mask]))
+        tr = float(np.median(t[rw_mask]))
+        sl = (fr - fl) / max(tr - tl, 1e-6)
+        base_in = fl + sl * (t[in_mask] - tl)
+        oot_resid = np.concatenate([f[lw_mask] - fl, f[rw_mask] - fr])
+        oot_mad = 1.4826 * float(np.median(np.abs(oot_resid - np.median(oot_resid))))
+        wt_in = _trap_weights(np.abs(t[in_mask] - t0_btjd))
+        iv_in = 1.0 / (fe[in_mask] ** 2)
+        w2_iv = float(np.sum((wt_in * wt_in) * iv_in))
+        w2_sum = float(np.sum(wt_in * wt_in))
+        if w2_iv > 0.0 and w2_sum > 0.0:
+            d_hat = float(np.sum(wt_in * iv_in * (base_in - f[in_mask])) / w2_iv)
+            e_in_phot = max(1.0 / math.sqrt(w2_iv), 1e-9)
+
+            # Empirical white-noise cadence scatter from full OOT point-to-point MAD
+            # (scale-invariant to both under- and over-estimated photometric error bars).
+            oot_all = np.abs(t - t0_btjd) > 0.75 * dur_days
+            t_oot, f_oot, fe_oot = t[oot_all], f[oot_all], fe[oot_all]
+            sig_white_p2p = 0.0
+            if f_oot.size >= 10:
+                df_oot = np.diff(f_oot)
+                sig_white_p2p = 1.4826 * float(np.median(np.abs(df_oot - np.median(df_oot)))) / math.sqrt(2.0)
+            sig_white_emp = sig_white_p2p if sig_white_p2p > 0.0 else oot_mad
+            e_in_white = (
+                max(sig_white_emp / math.sqrt(w2_sum), 1e-9)
+                if sig_white_emp > 0.0
+                else e_in_phot
+            )
+            local_snr_white = float(d_hat / e_in_white)
+
+            # Calibrate empirical Pont et al. (2006) red-noise factor beta_red on OOT cadences.
+            # Using identical photometric denominator `e_c` for both `z_transit_phot` and `z_cal`
+            # without clamping `sigma_z` at 1.0 makes `snr_emp` strictly invariant to any positive
+            # constant scaling error in `flux_err` (both under- and over-estimated).
+            calibrated = False
+            if t_oot.size >= 40:
+                step_cal = max(0.25 * dur_days, 0.05)
+                grid_cal = np.arange(
+                    float(t_oot[0]) + 1.5 * dur_days,
+                    float(t_oot[-1]) - 1.5 * dur_days,
+                    step_cal,
+                )
+                z_cal: list[float] = []
+                for tc in grid_cal:
+                    in_c = np.abs(t_oot - tc) <= half_d
+                    lw_c = (t_oot >= tc - 1.5 * dur_days) & (t_oot < tc - half_d)
+                    rw_c = (t_oot > tc + half_d) & (t_oot <= tc + 1.5 * dur_days)
+                    if int(np.sum(in_c)) < 3 or int(np.sum(lw_c)) < 3 or int(np.sum(rw_c)) < 3:
+                        continue
+                    fl_c = float(np.median(f_oot[lw_c]))
+                    fr_c = float(np.median(f_oot[rw_c]))
+                    tl_c = float(np.median(t_oot[lw_c]))
+                    tr_c = float(np.median(t_oot[rw_c]))
+                    sl_c = (fr_c - fl_c) / max(tr_c - tl_c, 1e-6)
+                    base_c = fl_c + sl_c * (t_oot[in_c] - tl_c)
+                    wt_c = _trap_weights(np.abs(t_oot[in_c] - tc))
+                    iv_c = 1.0 / (fe_oot[in_c] ** 2)
+                    w2_iv_c = float(np.sum((wt_c * wt_c) * iv_c))
+                    if w2_iv_c <= 0.0:
+                        continue
+                    d_c = float(np.sum(wt_c * iv_c * (base_c - f_oot[in_c])) / w2_iv_c)
+                    e_c = max(1.0 / math.sqrt(w2_iv_c), 1e-9)
+                    z_cal.append(d_c / e_c)
+                if len(z_cal) >= 8:
+                    z_arr = np.asarray(z_cal, dtype=float)
+                    z_med = float(np.median(z_arr))
+                    sigma_z = 1.4826 * float(np.median(np.abs(z_arr - z_med)))
+                    if sigma_z > 1e-9:
+                        z_transit_phot = float(d_hat / e_in_phot)
+                        snr_emp = float((z_transit_phot - z_med) / sigma_z)
+                        if local_snr_white > 0.0 and snr_emp > 0.0:
+                            local_snr_red = float(min(local_snr_white, snr_emp))
+                        else:
+                            local_snr_red = snr_emp
+                        beta_red = (
+                            max(1.0, float(local_snr_white / max(local_snr_red, 1e-6)))
+                            if local_snr_red > 0.0
+                            else max(1.0, sigma_z)
+                        )
+                        calibrated = True
+
+            if not calibrated:
+                local_snr_red = local_snr_white
+
+    # Effective SNR uses reported matched-filter SNR when supplied, cross-checked against local SNR.
+    eff_snr: float | None
+    if reported_snr_red is not None and np.isfinite(float(reported_snr_red)):
+        rep = float(reported_snr_red)
+        eff_snr = min(rep, local_snr_red) if local_snr_red is not None else rep
+    else:
+        eff_snr = local_snr_red
+
+    reasons: list[str] = []
+    sub_statuses: list[CheckStatus] = []
+
+    if eff_snr is None:
+        sub_statuses.append("WARN")
+        reasons.append("insufficient local wing coverage to verify red-noise SNR")
+    elif eff_snr < cfg.min_vetting_snr_red:
+        sub_statuses.append("FAIL")
+        reasons.append(
+            f"red-noise-scaled SNR={eff_snr:.2f} < minimum vetting floor {cfg.min_vetting_snr_red:.1f} "
+            f"(beta_red={beta_red:.2f})"
+        )
+    elif eff_snr < cfg.warn_vetting_snr_red:
+        sub_statuses.append("WARN")
+        reasons.append(
+            f"marginal red-noise-scaled SNR={eff_snr:.2f} < {cfg.warn_vetting_snr_red:.1f} "
+            f"(beta_red={beta_red:.2f})"
+        )
+
+    if beta_red >= cfg.warn_red_noise_beta:
+        sub_statuses.append("WARN")
+        reasons.append(
+            f"elevated correlated red noise on transit timescale (beta_red={beta_red:.2f} >= {cfg.warn_red_noise_beta:.1f})"
+        )
+
+    if "FAIL" in sub_statuses:
+        status: CheckStatus = "FAIL"
+        score = 0.0
+    elif "WARN" in sub_statuses:
+        status = "WARN"
+        score = 0.5
+    else:
+        status = "PASS"
+        score = 1.0
+
+    explanation = (
+        "; ".join(reasons)
+        if reasons
+        else f"Red-noise-calibrated SNR={eff_snr:.2f} >= {cfg.min_vetting_snr_red:.1f} (beta_red={beta_red:.2f})."
+    )
+
+    return CheckResult(
+        name="red_noise_snr",
+        status=status,
+        score=score,
+        metrics={
+            "effective_snr_red": eff_snr,
+            "reported_snr_red": float(reported_snr_red) if reported_snr_red is not None else None,
+            "local_snr_red": local_snr_red,
+            "local_snr_white": local_snr_white,
+            "beta_red": float(beta_red),
+            "min_vetting_snr_red": float(cfg.min_vetting_snr_red),
         },
         explanation=explanation,
     )

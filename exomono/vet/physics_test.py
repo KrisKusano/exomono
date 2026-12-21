@@ -378,6 +378,98 @@ class PhysicsVetTest(absltest.TestCase):
         self.assertEqual(res.status, "WARN")
         self.assertIn("multi-planet", res.explanation)
 
+    def test_stellar_rotation_guard_kills_active_rotator_and_passes_quiet_or_deep_planet(self):
+        rng = np.random.default_rng(123)
+        t = np.arange(1550.0, 1577.0, 1.0 / 48.0)
+        # Active K-dwarf rotator (models TIC 193252158): P_rot = 7.0 d, semi-amp = 500 ppm.
+        rot_wave = 500e-6 * np.sin(2.0 * math.pi * (t - 1550.0) / 7.0)
+        f_rot = 1.0 + rot_wave + rng.normal(0.0, 150e-6, size=t.size)
+
+        # Shallow 550 ppm, 20.6 h dip on this rotator -> FAIL (amp/depth ~ 0.91, ACF confirms 7 d).
+        res_fp = physics.check_stellar_rotation(
+            time_btjd=t,
+            raw_flux=f_rot,
+            t0_btjd=1566.7,
+            duration_hours=20.6,
+            depth_ppm=550.0,
+        )
+        self.assertEqual(res_fp.status, "FAIL")
+        self.assertAlmostEqual(res_fp.metrics["ls_period_days"], 7.0, delta=0.5)
+        self.assertTrue(res_fp.metrics["acf_harmonic_match"])
+        self.assertGreaterEqual(res_fp.metrics["amp_to_depth_ratio"], 0.60)
+
+        # Deep 6000 ppm real giant transit on the same active star -> PASS (amp/depth ~ 0.08).
+        res_deep = physics.check_stellar_rotation(
+            time_btjd=t,
+            raw_flux=f_rot,
+            t0_btjd=1566.7,
+            duration_hours=10.0,
+            depth_ppm=6000.0,
+        )
+        self.assertEqual(res_deep.status, "PASS")
+        self.assertLess(res_deep.metrics["amp_to_depth_ratio"], 0.2)
+
+        # Quiet star with white noise only -> PASS.
+        f_quiet = 1.0 + rng.normal(0.0, 200e-6, size=t.size)
+        res_quiet = physics.check_stellar_rotation(
+            time_btjd=t,
+            raw_flux=f_quiet,
+            t0_btjd=1566.7,
+            duration_hours=10.0,
+            depth_ppm=500.0,
+        )
+        self.assertEqual(res_quiet.status, "PASS")
+
+        # Short baseline (< 4 d) -> PASS safely without error.
+        t_short = np.arange(1565.0, 1568.0, 1.0 / 48.0)
+        res_short = physics.check_stellar_rotation(
+            time_btjd=t_short,
+            raw_flux=np.ones_like(t_short),
+            t0_btjd=1566.5,
+            duration_hours=8.0,
+            depth_ppm=500.0,
+        )
+        self.assertEqual(res_short.status, "PASS")
+
+        # Pure monotonic linear drift (non-periodic) must NOT produce a spurious high ACF peak.
+        f_lin = 1.0 + 1200e-6 * ((t - 1550.0) / 27.0 - 0.5) + rng.normal(0.0, 100e-6, size=t.size)
+        res_lin = physics.check_stellar_rotation(
+            time_btjd=t,
+            raw_flux=f_lin,
+            t0_btjd=1563.5,
+            duration_hours=15.0,
+            depth_ppm=600.0,
+        )
+        self.assertEqual(res_lin.status, "PASS")
+        self.assertLess(res_lin.metrics["acf_peak"], 0.2)
+
+        # Short real sub-Neptune (4 h, 500 ppm) on an active 5 d rotator (semi-amp 400 ppm):
+        # T14 / P_rot = 0.033 < 0.04 so it must WARN (not FAIL).
+        f_rot5 = 1.0 + 400e-6 * np.sin(2.0 * math.pi * (t - 1550.0) / 5.0) + rng.normal(0.0, 100e-6, size=t.size)
+        res_short_tr = physics.check_stellar_rotation(
+            time_btjd=t,
+            raw_flux=f_rot5,
+            t0_btjd=1563.5,
+            duration_hours=4.0,
+            depth_ppm=500.0,
+        )
+        self.assertEqual(res_short_tr.status, "WARN")
+        self.assertLess(res_short_tr.metrics["t14_to_prot_ratio"], 0.04)
+
+        # Multi-sector period consistency confirmation via extra_sectors.
+        t_s2 = np.arange(1600.0, 1627.0, 1.0 / 48.0)
+        f_s2 = 1.0 + 500e-6 * np.sin(2.0 * math.pi * (t_s2 - 1600.0) / 7.1) + rng.normal(0.0, 150e-6, size=t_s2.size)
+        res_multi = physics.check_stellar_rotation(
+            time_btjd=t,
+            raw_flux=f_rot,
+            t0_btjd=1566.7,
+            duration_hours=20.6,
+            depth_ppm=550.0,
+            extra_sectors=[(t_s2, f_s2)],
+        )
+        self.assertEqual(res_multi.status, "FAIL")
+        self.assertGreaterEqual(res_multi.metrics["n_consistent_sectors"], 2)
+
 
 if __name__ == "__main__":
     absltest.main()

@@ -22,6 +22,7 @@ from exomono.agent.protocol import build_skeptic_packet
 from exomono.agent.skeptic import run_skeptic_review
 from exomono.campaigns.pipeline_steps import (
     build_chromaticity_and_packet_summaries,
+    extract_other_sector_raw_series,
     gather_candidate_telemetry,
     persist_vetting_results_for_candidate,
     render_candidate_dossier_bundle,
@@ -768,11 +769,11 @@ def run_scaled_ffi_sweep(
                 return local_lcs, local_dets, local_ccd, local_warns
 
             local_vis: dict[int, list[tess.TessSectorVisibility]] = {}
-            seen_sectors: set[int] = set()
-            for lc in lcs:
-                if lc.sector in seen_sectors:
-                    continue
-                seen_sectors.add(lc.sector)
+            best_by_sec: dict[int, Any] = {}
+            for lc_cand in lcs:
+                if lc_cand.sector not in best_by_sec:
+                    best_by_sec[lc_cand.sector] = lc_cand
+            for lc in best_by_sec.values():
                 try:
                     raw_t = np.asarray(lc.time_btjd, dtype=float)
                     raw_f = np.asarray(lc.flux, dtype=float)
@@ -815,6 +816,7 @@ def run_scaled_ffi_sweep(
                         min_snr=eff_min_snr,
                     )
                     cam_id, ccd_id = _resolve_sector_camera_ccd(tgt, lc.sector, local_vis, pred_fn)
+                    other_secs = extract_other_sector_raw_series(best_by_sec, lc.sector)
                     for hit in hits[:2]:
                         local_ccd.append(
                             instrumental.CcdEvent(
@@ -827,7 +829,7 @@ def run_scaled_ffi_sweep(
                             )
                         )
                         local_dets.append(
-                            (tgt, lc, det, hit, raw_t, raw_q, f_good, fe_good, q_good, sap_bkg_g, pos1_g, pos2_g, cam_id, ccd_id)
+                            (tgt, lc, det, hit, raw_t, raw_q, f_good, fe_good, q_good, sap_bkg_g, pos1_g, pos2_g, cam_id, ccd_id, other_secs)
                         )
                 except Exception as exc:  # pylint: disable=broad-except
                     local_warns.append(f"FFI scan failed for TIC {tgt.tic_id} S{lc.sector}: {exc}")
@@ -874,7 +876,7 @@ def run_scaled_ffi_sweep(
             n_prefiltered = 0
 
             def _vet_one_detection(item, star_cache: dict[str, Any]):
-                tgt, lc, det, hit, raw_t, raw_q, f_good, fe_good, q_good, sap_bkg_g, pos1_g, pos2_g, cam_id, ccd_id = item
+                tgt, lc, det, hit, raw_t, raw_q, f_good, fe_good, q_good, sap_bkg_g, pos1_g, pos2_g, cam_id, ccd_id, other_secs = item
                 ccd_chk = instrumental.check_ccd_coincidence(
                     t0_btjd=hit.t0_btjd,
                     sector=lc.sector,
@@ -900,8 +902,11 @@ def run_scaled_ffi_sweep(
                         flux=det.detrended_flux,
                         flux_err=fe_norm,
                         quality=q_good,
+                        raw_flux=f_good,
                         raw_time_btjd=raw_t,
                         raw_quality=raw_q,
+                        reported_snr_red=hit.snr_red,
+                        extra_sectors=other_secs,
                         sap_bkg=raw_sap_bkg,
                         pos_corr1=raw_pos1,
                         pos_corr2=raw_pos2,
@@ -965,6 +970,11 @@ def run_scaled_ffi_sweep(
                     flux=det.detrended_flux,
                     flux_err=fe_norm,
                     quality=q_good,
+                    raw_flux=f_good,
+                    raw_time_btjd=raw_t,
+                    raw_quality=raw_q,
+                    reported_snr_red=hit.snr_red,
+                    extra_sectors=other_secs,
                     sap_bkg=sap_bkg_g,
                     pos_corr1=pos1_g,
                     pos_corr2=pos2_g,

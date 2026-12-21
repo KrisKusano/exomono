@@ -263,6 +263,143 @@ class InstrumentalVetTest(absltest.TestCase):
         self.assertEqual(res_crowded.status, "PASS")
         self.assertAlmostEqual(res_crowded.metrics["crowdsap_applied"], 0.6)
 
+    def test_gap_and_ramp_kills_egress_gap_desat_and_post_downlink_ramp(self):
+        # Model TIC 400062984 S57: 3-day downlink gap ending 0.7 d before t0,
+        # steep downward thermal ramp, and a 0.22-day gap overlapping egress
+        # with Bit 6 momentum dumps at the gap boundary.
+        t1 = np.arange(2855.0, 2863.3, 1.0 / 48.0)
+        t2 = np.arange(2866.42, 2878.0, 1.0 / 48.0)
+        t_raw = np.concatenate([t1, t2])
+        q_raw = np.zeros(t_raw.size, dtype=np.int64)
+        # Drop egress [2867.25, 2867.47] and fire Bit 6 desat at 2867.465.
+        egress_gap = (t_raw >= 2867.25) & (t_raw <= 2867.47)
+        q_raw[np.argmin(np.abs(t_raw - 2867.465))] = instrumental.FLAG_DESAT
+        t_good = t_raw[~egress_gap]
+        # Downward thermal ramp of -600 ppm/day on a 500 ppm dip (dur = 8.5 h).
+        f_raw = 1.0 - 600e-6 * (t_good - 2866.42)
+        res = instrumental.check_gap_and_ramp(
+            time_btjd=t_good,
+            t0_btjd=2867.12,
+            duration_hours=8.5,
+            depth_ppm=500.0,
+            raw_flux=f_raw,
+            raw_time_btjd=t_raw,
+            raw_quality=q_raw,
+        )
+        self.assertEqual(res.status, "FAIL")
+        self.assertGreaterEqual(res.metrics["max_intransit_gap_frac"], 0.35)
+        self.assertTrue(res.metrics["desat_on_gap"])
+        self.assertLessEqual(res.metrics["post_downlink_days"], 1.0)
+        self.assertGreaterEqual(res.metrics["ramp_to_depth_ratio"], 0.25)
+
+    def test_gap_and_ramp_passes_clean_and_flat_post_downlink_transit(self):
+        # Clean continuous transit far from gaps -> PASS.
+        t_clean = np.arange(1800.0, 1827.0, 1.0 / 48.0)
+        f_clean = np.ones_like(t_clean)
+        res_clean = instrumental.check_gap_and_ramp(
+            time_btjd=t_clean,
+            t0_btjd=1813.0,
+            duration_hours=8.0,
+            depth_ppm=2000.0,
+            raw_flux=f_clean,
+        )
+        self.assertEqual(res_clean.status, "PASS")
+
+        # Flat real transit sitting 0.15 d after a 2-day downlink gap (like TOI-5678 b)
+        # with NO in-transit gap and flat baseline -> PASS.
+        t_a = np.arange(1410.0, 1420.0, 1.0 / 48.0)
+        t_b = np.arange(1422.0, 1435.0, 1.0 / 48.0)
+        t_dl = np.concatenate([t_a, t_b])
+        f_dl = np.ones_like(t_dl)
+        res_dl = instrumental.check_gap_and_ramp(
+            time_btjd=t_dl,
+            t0_btjd=1422.25,
+            duration_hours=4.5,
+            depth_ppm=2000.0,
+            raw_flux=f_dl,
+        )
+        self.assertEqual(res_dl.status, "PASS")
+
+        # Inter-orbit flux step offset across a 1.1 d downlink gap with completely flat Orbit 2
+        # (plus a single 5% flare in loc_oot) MUST stay within Orbit 2 and PASS with ~0 ramp.
+        t_o1 = np.arange(1410.0, 1420.0, 1.0 / 48.0)
+        t_o2 = np.arange(1421.1, 1434.0, 1.0 / 48.0)
+        t_step = np.concatenate([t_o1, t_o2])
+        f_step = np.concatenate([np.ones_like(t_o1), np.full_like(t_o2, 1.005)])
+        f_step[np.argmin(np.abs(t_step - 1422.8))] = 1.055  # isolated flare at edge of loc_oot
+        res_step = instrumental.check_gap_and_ramp(
+            time_btjd=t_step,
+            t0_btjd=1421.40,
+            duration_hours=6.0,
+            depth_ppm=1000.0,
+            raw_flux=f_step,
+        )
+        self.assertEqual(res_step.status, "PASS")
+        self.assertLess(res_step.metrics["ramp_to_depth_ratio"], 0.05)
+
+        # Empty/tiny input -> WARN gracefully.
+        res_empty = instrumental.check_gap_and_ramp(
+            time_btjd=[], t0_btjd=1800.0, duration_hours=6.0, depth_ppm=1000.0
+        )
+        self.assertEqual(res_empty.status, "WARN")
+
+    def test_red_noise_snr_kills_marginal_dip_and_is_scale_invariant(self):
+        rng = np.random.default_rng(77)
+        t = np.arange(1950.0, 1977.0, 1.0 / 48.0)
+        noise = rng.normal(0.0, 300e-6, size=t.size)
+        # Strong clean transit (3000 ppm, 8.5 h) -> PASS even if flux_err is underestimated 5x!
+        f_strong = 1.0 + noise
+        f_strong[np.abs(t - 1964.0) <= 0.5 * (8.5 / 24.0)] -= 3000e-6
+        res_strong = instrumental.check_red_noise_snr(
+            time_btjd=t,
+            detrended_flux=f_strong,
+            t0_btjd=1964.0,
+            duration_hours=8.5,
+            flux_err=np.full_like(t, 60e-6),  # 5x underestimated photometric error
+            reported_snr_red=25.0,
+        )
+        self.assertEqual(res_strong.status, "PASS")
+        self.assertGreater(res_strong.metrics["local_snr_red"], 15.0)
+
+        # Exact scale-invariance for BOTH under- and over-estimated flux_err (0.2x, 1x, 5x).
+        f_med = 1.0 + noise
+        f_med[np.abs(t - 1964.0) <= 0.5 * (8.5 / 24.0)] -= 1000e-6
+        res_1x = instrumental.check_red_noise_snr(
+            time_btjd=t, detrended_flux=f_med, t0_btjd=1964.0, duration_hours=8.5,
+            flux_err=np.full_like(t, 300e-6),
+        )
+        res_02x = instrumental.check_red_noise_snr(
+            time_btjd=t, detrended_flux=f_med, t0_btjd=1964.0, duration_hours=8.5,
+            flux_err=np.full_like(t, 60e-6),
+        )
+        res_5x = instrumental.check_red_noise_snr(
+            time_btjd=t, detrended_flux=f_med, t0_btjd=1964.0, duration_hours=8.5,
+            flux_err=np.full_like(t, 1500e-6),
+        )
+        self.assertEqual(res_1x.status, "PASS")
+        self.assertEqual(res_02x.status, "PASS")
+        self.assertEqual(res_5x.status, "PASS")
+        self.assertAlmostEqual(
+            res_1x.metrics["local_snr_red"], res_02x.metrics["local_snr_red"], places=5
+        )
+        self.assertAlmostEqual(
+            res_1x.metrics["local_snr_red"], res_5x.metrics["local_snr_red"], places=5
+        )
+
+        # Marginal 5.3-sigma dip (models TIC 470017283 S24) -> FAIL.
+        f_weak = 1.0 + noise
+        f_weak[np.abs(t - 1964.0) <= 0.5 * (8.5 / 24.0)] -= 250e-6
+        res_weak = instrumental.check_red_noise_snr(
+            time_btjd=t,
+            detrended_flux=f_weak,
+            t0_btjd=1964.0,
+            duration_hours=8.5,
+            flux_err=np.full_like(t, 300e-6),
+            reported_snr_red=5.3,
+        )
+        self.assertEqual(res_weak.status, "FAIL")
+        self.assertLess(res_weak.metrics["effective_snr_red"], 6.5)
+
 
 if __name__ == "__main__":
     absltest.main()

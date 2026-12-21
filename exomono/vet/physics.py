@@ -22,7 +22,7 @@ from typing import Any, Sequence
 from absl import logging
 import numpy as np
 from pydantic import BaseModel, Field
-from scipy import optimize
+from scipy import optimize, signal
 
 from exomono import config
 from exomono.constants import (
@@ -1156,6 +1156,325 @@ def check_host_classification(
             "teff_k": float(teff_k) if teff_k is not None else None,
             "is_giant_or_clump": is_giant,
             "is_yso_or_dipper": bool(is_yso_or_dipper),
+        },
+        explanation=explanation,
+    )
+
+
+def _bin_hourly_median(t: np.ndarray, f: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Bin sorted `(t, f)` into 1-hour median bins; returns `(t_bin, f_bin, bin_idx)`."""
+    t0 = float(t[0])
+    bins = np.floor((t - t0) * HOURS_PER_DAY).astype(np.int64)
+    ub, inv = np.unique(bins, return_inverse=True)
+    tb = np.empty(ub.size, dtype=float)
+    fb = np.empty(ub.size, dtype=float)
+    for i in range(ub.size):
+        m = inv == i
+        tb[i] = float(np.median(t[m]))
+        fb[i] = float(np.median(f[m]))
+    return tb, fb, ub - ub[0]
+
+
+def _lomb_scargle_peak(
+    tb: np.ndarray,
+    fb: np.ndarray,
+    min_period_days: float = 0.5,
+    max_period_days: float = 15.0,
+) -> tuple[float, float, float, float]:
+    """Compute normalized Lomb-Scargle peak `(period_d, power, fap, semi_amp_ppm)`."""
+    span = float(tb[-1] - tb[0])
+    p_hi = min(max_period_days, 0.65 * span)
+    if tb.size < 15 or p_hi <= min_period_days:
+        return 0.0, 0.0, 1.0, 0.0
+
+    y = fb - float(np.mean(fb))
+    if float(np.std(y)) <= 1e-12:
+        return 0.0, 0.0, 1.0, 0.0
+
+    f_min = 1.0 / p_hi
+    f_max = 1.0 / min_period_days
+    n_freq = max(400, int(math.ceil(5.0 * (f_max - f_min) * span)))
+    n_freq = min(n_freq, 3000)
+    freqs = np.linspace(f_min, f_max, n_freq)
+    ang_freqs = 2.0 * math.pi * freqs
+    try:
+        pgram = signal.lombscargle(tb, y, ang_freqs, normalize=True, floating_mean=True)
+    except TypeError:
+        pgram = signal.lombscargle(tb, y, ang_freqs, normalize=True)
+    pgram = np.clip(np.nan_to_num(pgram, nan=0.0, posinf=0.0, neginf=0.0), 0.0, 1.0)
+    bi = int(np.argmax(pgram))
+    best_f = float(freqs[bi])
+    best_p = 1.0 / best_f
+    best_pwr = float(pgram[bi])
+
+    # Analytical false-alarm probability for normalized standard Lomb-Scargle power.
+    n_pts = int(tb.size)
+    p_single = (1.0 - min(best_pwr, 1.0 - 1e-12)) ** (0.5 * max(n_pts - 3, 1))
+    n_indep = max(1.0, (f_max - f_min) * span)
+    if p_single >= 1.0:
+        fap = 1.0
+    elif p_single <= 0.0:
+        fap = 0.0
+    else:
+        fap = float(-math.expm1(n_indep * math.log1p(-min(p_single, 1.0 - 1e-15))))
+        fap = float(np.clip(fap, 0.0, 1.0))
+
+    # Fit sinusoid at best_f for exact semi-amplitude in ppm.
+    phase = 2.0 * math.pi * best_f * (tb - tb[0])
+    design = np.column_stack([np.ones_like(tb), np.cos(phase), np.sin(phase)])
+    coef, *_ = np.linalg.lstsq(design, fb, rcond=None)
+    semi_amp_ppm = float(math.hypot(float(coef[1]), float(coef[2])) * 1e6)
+    return best_p, best_pwr, fap, semi_amp_ppm
+
+
+def _acf_first_periodic_peak(
+    fb: np.ndarray,
+    bin_idx: np.ndarray,
+    max_period_days: float = 15.0,
+) -> tuple[float, float]:
+    """McQuillan et al. (2013) ACF local-maximum peak `(acf_peak, acf_period_days)` on 1-hr grid."""
+    if bin_idx.size < 30:
+        return 0.0, 0.0
+    n_grid = int(bin_idx[-1]) + 1
+    max_lag = min(int(max_period_days * HOURS_PER_DAY), n_grid // 2)
+    if max_lag < 12:
+        return 0.0, 0.0
+
+    # Global-mean-subtracted series per McQuillan et al. (2013) Eq. 1.
+    # Avoids per-lag re-centering, which would spuriously give ACF ~ +1.0 for monotonic linear drifts.
+    y_grid = np.full(n_grid, np.nan, dtype=float)
+    y_grid[bin_idx] = fb - float(np.mean(fb))
+    y_fin = y_grid[np.isfinite(y_grid)]
+    total_var = float(np.sum(y_fin * y_fin))
+    if total_var <= 0.0:
+        return 0.0, 0.0
+
+    acf = np.full(max_lag + 1, np.nan, dtype=float)
+    acf[0] = 1.0
+    for lag in range(1, max_lag + 1):
+        a = y_grid[:-lag]
+        b = y_grid[lag:]
+        m = np.isfinite(a) & np.isfinite(b)
+        if int(np.sum(m)) >= 24:
+            am = a[m]
+            bm = b[m]
+            denom = math.sqrt(float(np.sum(am * am) * np.sum(bm * bm)))
+            if denom > 0.0:
+                acf[lag] = float(np.sum(am * bm) / denom)
+
+    # 3-point smoothing to suppress single-hour noise spikes.
+    smooth = np.copy(acf)
+    for k in range(1, max_lag):
+        win = acf[k - 1 : k + 2]
+        fin = win[np.isfinite(win)]
+        if fin.size > 0:
+            smooth[k] = float(np.mean(fin))
+
+    # Find first genuine trough (zero-crossing or local minimum < 0.5) after lag >= 4 h,
+    # avoiding tiny high-ACF noise wiggles on monotonic drifts.
+    start_search = None
+    trough_val = 0.0
+    for k in range(4, max_lag - 1):
+        if not np.isfinite(smooth[k]):
+            continue
+        if smooth[k] <= 0.0:
+            start_search = k
+            trough_val = float(smooth[k])
+            break
+        if (
+            smooth[k] < 0.5
+            and np.isfinite(smooth[k - 1])
+            and np.isfinite(smooth[k + 1])
+            and smooth[k] <= smooth[k - 1]
+            and smooth[k] < smooth[k + 1]
+        ):
+            start_search = k
+            trough_val = float(smooth[k])
+            break
+    if start_search is None:
+        return 0.0, 0.0
+
+    best_r = 0.0
+    best_lag = 0
+    running_min = trough_val
+    for k in range(max(start_search + 1, 6), max_lag):
+        if not (np.isfinite(smooth[k - 1]) and np.isfinite(smooth[k]) and np.isfinite(smooth[k + 1])):
+            continue
+        if smooth[k] < running_min:
+            running_min = float(smooth[k])
+        # Require genuine periodic rebound prominence (>= 0.10 above preceding trough).
+        if (
+            smooth[k] >= smooth[k - 1]
+            and smooth[k] >= smooth[k + 1]
+            and (smooth[k] - running_min) >= 0.10
+            and smooth[k] > best_r
+        ):
+            best_r = float(smooth[k])
+            best_lag = k
+
+    return best_r, (float(best_lag) / HOURS_PER_DAY if best_lag > 0 else 0.0)
+
+
+def _periods_match_harmonic(p1: float, p2: float, rel_tol: float = 0.25) -> bool:
+    """Return True if `p1` and `p2` agree within `rel_tol` at 1x, 0.5x, or 2x harmonic."""
+    if p1 <= 0.0 or p2 <= 0.0:
+        return False
+    for mult in (0.5, 1.0, 2.0):
+        if abs(p1 - mult * p2) / max(mult * p2, 1e-6) <= rel_tol:
+            return True
+    return False
+
+
+def check_stellar_rotation(
+    time_btjd: Sequence[float] | np.ndarray,
+    raw_flux: Sequence[float] | np.ndarray,
+    t0_btjd: float,
+    duration_hours: float,
+    depth_ppm: float,
+    extra_sectors: Sequence[tuple[Sequence[float] | np.ndarray, Sequence[float] | np.ndarray]] | None = None,
+    cfg: config.VettingConfig | None = None,
+) -> CheckResult:
+    """Lomb-Scargle + Autocorrelation (ACF) stellar-rotation / starspot guard.
+
+    Masks out the candidate transit (`|t - t0| <= 0.75 * T14`) and tests whether
+    the out-of-transit raw light curve exhibits coherent periodic starspot
+    modulation whose amplitude is comparable to the candidate dip depth.
+    """
+    cfg = cfg or config.VettingConfig()
+    t = np.asarray(time_btjd, dtype=float)
+    f = np.asarray(raw_flux, dtype=float)
+    valid = np.isfinite(t) & np.isfinite(f) & (f > 0.0)
+    if int(np.sum(valid)) < 20:
+        return CheckResult(
+            name="stellar_rotation",
+            status="PASS",
+            score=1.0,
+            metrics={
+                "ls_period_days": None,
+                "ls_power": 0.0,
+                "ls_fap": 1.0,
+                "ls_semi_amp_ppm": 0.0,
+                "amp_to_depth_ratio": 0.0,
+                "acf_peak": 0.0,
+                "acf_period_days": None,
+                "acf_harmonic_match": False,
+                "n_consistent_sectors": 0,
+            },
+            explanation="Insufficient raw photometry for stellar-rotation check.",
+        )
+
+    order = np.argsort(t[valid])
+    t_s = t[valid][order]
+    f_s = f[valid][order]
+    med_f = float(np.median(f_s))
+    f_norm = f_s / med_f
+
+    dur_days = max(float(duration_hours) / HOURS_PER_DAY, 1.0 / HOURS_PER_DAY)
+    oot = np.abs(t_s - float(t0_btjd)) > 0.75 * dur_days
+    t_oot, f_oot = t_s[oot], f_norm[oot]
+    if t_oot.size < 20 or float(t_oot[-1] - t_oot[0]) < 4.0:
+        return CheckResult(
+            name="stellar_rotation",
+            status="PASS",
+            score=1.0,
+            metrics={
+                "ls_period_days": None,
+                "ls_power": 0.0,
+                "ls_fap": 1.0,
+                "ls_semi_amp_ppm": 0.0,
+                "amp_to_depth_ratio": 0.0,
+                "acf_peak": 0.0,
+                "acf_period_days": None,
+                "acf_harmonic_match": False,
+                "n_consistent_sectors": 0,
+            },
+            explanation="Out-of-transit baseline < 4 d; skipped stellar-rotation periodogram.",
+        )
+
+    tb, fb, bin_idx = _bin_hourly_median(t_oot, f_oot)
+    ls_p, ls_pwr, ls_fap, ls_amp_ppm = _lomb_scargle_peak(tb, fb)
+    acf_peak, acf_p = _acf_first_periodic_peak(fb, bin_idx)
+    acf_match = _periods_match_harmonic(acf_p, ls_p, rel_tol=0.25)
+
+    eff_depth = max(float(depth_ppm), 1.0)
+    amp_to_depth = float(ls_amp_ppm / eff_depth)
+    t14_to_prot = float(dur_days / ls_p) if ls_p > 0.0 else 0.0
+
+    # Optional multi-sector coherence check across additional sectors.
+    n_consistent_sectors = 1 if (ls_pwr >= cfg.rotation_ls_power_warn and ls_fap < 1e-3) else 0
+    if extra_sectors and ls_p > 0.0:
+        for t_ex_raw, f_ex_raw in extra_sectors:
+            te = np.asarray(t_ex_raw, dtype=float)
+            fe = np.asarray(f_ex_raw, dtype=float)
+            ok = np.isfinite(te) & np.isfinite(fe) & (fe > 0.0)
+            if int(np.sum(ok)) < 20:
+                continue
+            ord_e = np.argsort(te[ok])
+            te_s = te[ok][ord_e]
+            fe_s = fe[ok][ord_e] / float(np.median(fe[ok]))
+            if float(te_s[-1] - te_s[0]) < 4.0:
+                continue
+            tbe, fbe, _ = _bin_hourly_median(te_s, fe_s)
+            p_e, pwr_e, fap_e, _ = _lomb_scargle_peak(tbe, fbe)
+            if (
+                pwr_e >= cfg.rotation_ls_power_warn
+                and fap_e < 1e-3
+                and _periods_match_harmonic(p_e, ls_p, rel_tol=0.25)
+            ):
+                n_consistent_sectors += 1
+
+    strong_ls = (ls_pwr >= cfg.rotation_ls_power_fail) and (ls_fap < 1e-4)
+    moderate_ls = (ls_pwr >= cfg.rotation_ls_power_warn) and (ls_fap < 1e-3)
+    acf_confirmed = (acf_peak >= cfg.rotation_acf_peak_confirm) and acf_match
+    multi_sector_confirmed = n_consistent_sectors >= 2
+    # Physical timescale gate: a starspot trough cannot mimic a short sharp transit
+    # (T14 << P_rot) unless the spot amplitude overwhelms the transit depth (>= 1.5x).
+    timescale_plausible = (t14_to_prot >= 0.04) or (amp_to_depth >= 1.5)
+
+    if (
+        (strong_ls or (moderate_ls and multi_sector_confirmed))
+        and amp_to_depth >= cfg.rotation_amp_to_depth_fail
+        and timescale_plausible
+    ):
+        status: CheckStatus = "FAIL"
+        score = 0.0
+        explanation = (
+            f"Coherent stellar rotation / starspot modulation detected "
+            f"(P_LS={ls_p:.2f} d, power={ls_pwr:.3f}, FAP={ls_fap:.1e}, "
+            f"semi-amp={ls_amp_ppm:.0f} ppm = {amp_to_depth:.2f}x depth, "
+            f"ACF_peak={acf_peak:.2f} at {acf_p:.2f} d): high risk of starspot trough false positive."
+        )
+    elif moderate_ls and amp_to_depth >= cfg.rotation_amp_to_depth_warn:
+        status = "WARN"
+        score = 0.45
+        explanation = (
+            f"Moderate periodic stellar variability (P_LS={ls_p:.2f} d, power={ls_pwr:.3f}, "
+            f"semi-amp={ls_amp_ppm:.0f} ppm = {amp_to_depth:.2f}x depth, ACF_peak={acf_peak:.2f})."
+        )
+    else:
+        status = "PASS"
+        score = 1.0
+        explanation = (
+            f"No disqualifying stellar-rotation modulation "
+            f"(P_LS={ls_p:.2f} d, power={ls_pwr:.3f}, semi-amp/depth={amp_to_depth:.2f}, "
+            f"ACF_peak={acf_peak:.2f})."
+        )
+
+    return CheckResult(
+        name="stellar_rotation",
+        status=status,
+        score=score,
+        metrics={
+            "ls_period_days": float(ls_p) if ls_p > 0.0 else None,
+            "ls_power": float(ls_pwr),
+            "ls_fap": float(ls_fap),
+            "ls_semi_amp_ppm": float(ls_amp_ppm),
+            "amp_to_depth_ratio": float(amp_to_depth),
+            "t14_to_prot_ratio": float(t14_to_prot),
+            "acf_peak": float(acf_peak),
+            "acf_period_days": float(acf_p) if acf_p > 0.0 else None,
+            "acf_harmonic_match": bool(acf_match),
+            "n_consistent_sectors": int(n_consistent_sectors),
         },
         explanation=explanation,
     )

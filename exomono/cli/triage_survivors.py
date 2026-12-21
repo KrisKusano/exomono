@@ -74,6 +74,8 @@ def _blind_packet_for_llm(pkt: SkepticPacket, blind_candidate_id: str) -> dict[s
         update={
             "candidate_id": blind_candidate_id,
             "check_results": scrubbed_checks,
+            # Scrub local PNG path (which may embed TIC IDs) from blinded JSON export.
+            "four_panel_png_path": None,
         }
     )
     return blinded.model_dump(mode="json")

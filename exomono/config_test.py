@@ -19,6 +19,14 @@ class ConfigTest(parameterized.TestCase):
         self.assertGreater(
             cfg.matched_filter.min_snr_blind, cfg.matched_filter.min_snr_targeted
         )
+        self.assertEqual(cfg.matched_filter.min_snr_targeted, 6.5)
+        self.assertEqual(cfg.vetting.min_vetting_snr_red, 6.5)
+        self.assertLess(
+            cfg.vetting.rotation_amp_to_depth_warn, cfg.vetting.rotation_amp_to_depth_fail
+        )
+        self.assertLess(
+            cfg.vetting.max_intransit_gap_frac_warn, cfg.vetting.max_intransit_gap_frac_fail
+        )
         # Duration bank spacing ratio must stay <= 1.25.
         durations = cfg.matched_filter.durations_hours
         for prev_d, next_d in zip(durations, durations[1:]):
