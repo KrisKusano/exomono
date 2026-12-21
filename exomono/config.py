@@ -110,9 +110,12 @@ class MatchedFilterConfig(BaseModel):
         ),
     )
     min_snr_targeted: float = Field(
-        default=5.0,
+        default=6.5,
         gt=0.0,
-        description="Minimum SNR inside a Gaia DR4 Mode A predicted window.",
+        description=(
+            "Minimum red-noise-calibrated SNR inside a Gaia DR4 Mode A predicted window "
+            "(raised from 5.0 -> 6.5 to reject ~5-sigma correlated red-noise fluctuations)."
+        ),
     )
     min_transit_prob_mode_a: float = Field(
         default=0.005,
@@ -159,6 +162,89 @@ class VettingConfig(BaseModel):
         default=210.0,
         gt=0.0,
         description="Expanded Gaia DR4 cone radius (3.5 arcmin) for bright hosts (T < 8).",
+    )
+    # Stellar-rotation (Lomb-Scargle / ACF) guard thresholds
+    rotation_ls_power_warn: float = Field(
+        default=0.15,
+        ge=0.0,
+        le=1.0,
+        description="Minimum normalized Lomb-Scargle power to WARN on stellar rotation.",
+    )
+    rotation_ls_power_fail: float = Field(
+        default=0.22,
+        ge=0.0,
+        le=1.0,
+        description="Minimum normalized Lomb-Scargle power to FAIL on stellar rotation.",
+    )
+    rotation_amp_to_depth_warn: float = Field(
+        default=0.35,
+        gt=0.0,
+        description="Rotation semi-amplitude / candidate depth ratio WARN threshold.",
+    )
+    rotation_amp_to_depth_fail: float = Field(
+        default=0.60,
+        gt=0.0,
+        description="Rotation semi-amplitude / candidate depth ratio FAIL threshold.",
+    )
+    rotation_acf_peak_confirm: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=1.0,
+        description="Minimum ACF local-maximum peak confirming periodic starspot rotation.",
+    )
+    # Ingress/egress data-gap & post-downlink thermal ramp guard thresholds
+    min_gap_days: float = Field(
+        default=0.05,
+        gt=0.0,
+        description="Minimum timestamp gap (days) treated as a true data gap (1.2 hr).",
+    )
+    max_intransit_gap_frac_warn: float = Field(
+        default=0.20,
+        gt=0.0,
+        le=1.0,
+        description="In-transit / ingress / egress gap fraction of T14 for WARN.",
+    )
+    max_intransit_gap_frac_fail: float = Field(
+        default=0.35,
+        gt=0.0,
+        le=1.0,
+        description="In-transit / ingress / egress gap fraction of T14 for FAIL.",
+    )
+    downlink_gap_days: float = Field(
+        default=1.0,
+        gt=0.0,
+        description="Minimum gap duration (days) classified as a TESS downlink/orbit gap.",
+    )
+    post_downlink_buffer_days: float = Field(
+        default=1.0,
+        ge=0.0,
+        description="Post-downlink thermal settling window (days) checked for steep ramps/gaps.",
+    )
+    post_downlink_ramp_to_depth_warn: float = Field(
+        default=0.15,
+        gt=0.0,
+        description="Post-downlink |slope|*T14 / depth ratio WARN threshold.",
+    )
+    post_downlink_ramp_to_depth_fail: float = Field(
+        default=0.25,
+        gt=0.0,
+        description="Post-downlink |slope|*T14 / depth ratio FAIL threshold.",
+    )
+    # Red-noise / minimum-SNR vetting gate thresholds
+    min_vetting_snr_red: float = Field(
+        default=6.5,
+        gt=0.0,
+        description="Minimum red-noise-calibrated SNR required to pass deterministic vetting.",
+    )
+    warn_vetting_snr_red: float = Field(
+        default=7.5,
+        gt=0.0,
+        description="Red-noise-calibrated SNR below which deterministic vetting emits WARN.",
+    )
+    warn_red_noise_beta: float = Field(
+        default=3.0,
+        ge=1.0,
+        description="Pont et al. (2006) red-noise factor beta_red above which vetting emits WARN.",
     )
 
 

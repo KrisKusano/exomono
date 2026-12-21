@@ -272,6 +272,7 @@ def render_four_panel_png(
     duotransit_aliases: Sequence[PeriodAlias] | Sequence[float] = (),
     # Panel 4: Companion mass limits
     mass_limit_curve: MassLimitCurve | None = None,
+    title_override: str | None = None,
     dpi: int = 150,
 ) -> Path:
     """Render 4-panel headless Matplotlib `Agg` diagnostic PNG for human triage."""
@@ -571,7 +572,11 @@ def render_four_panel_png(
     ax_mass.set_ylabel("Upper Limit M_max [M_Jup]")
     ax_mass.legend(loc="upper left", fontsize=7.3, framealpha=0.85)
 
-    fig.suptitle(f"ExoMono Candidate Diagnostic Dossier: {candidate_id}", fontsize=12.5, fontweight="bold")
+    fig.suptitle(
+        title_override if title_override is not None else f"ExoMono Candidate Diagnostic Dossier: {candidate_id}",
+        fontsize=12.5,
+        fontweight="bold",
+    )
     fig.savefig(out, dpi=dpi, bbox_inches="tight")
     plt.close(fig)
     return out

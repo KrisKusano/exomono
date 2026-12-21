@@ -755,6 +755,11 @@ def run_vetting_gauntlet_for_candidate(
     flux: Sequence[float] | np.ndarray | None = None,
     flux_err: Sequence[float] | np.ndarray | None = None,
     quality: Sequence[int] | np.ndarray | None = None,
+    raw_flux: Sequence[float] | np.ndarray | None = None,
+    raw_time_btjd: Sequence[float] | np.ndarray | None = None,
+    raw_quality: Sequence[int] | np.ndarray | None = None,
+    reported_snr_red: float | None = None,
+    extra_sectors: Sequence[tuple[Sequence[float] | np.ndarray, Sequence[float] | np.ndarray]] | None = None,
     sap_bkg: Sequence[float] | np.ndarray | None = None,
     pos_corr1: Sequence[float] | np.ndarray | None = None,
     pos_corr2: Sequence[float] | np.ndarray | None = None,
@@ -826,6 +831,46 @@ def run_vetting_gauntlet_for_candidate(
                 ccd=ccd,
                 batch_events=ccd_events,
                 target_tic_id=tic_id,
+            )
+        )
+    if has_photometry:
+        raw_f_aligned = (
+            raw_flux
+            if (raw_flux is not None and len(raw_flux) == t_arr.size)
+            else None
+        )
+        results.append(
+            instrumental.check_gap_and_ramp(
+                time_btjd=t_arr,
+                t0_btjd=t0_btjd,
+                duration_hours=duration_hours,
+                depth_ppm=depth_ppm,
+                raw_flux=raw_f_aligned,
+                raw_time_btjd=raw_time_btjd,
+                raw_quality=raw_quality,
+                cfg=vet_cfg,
+            )
+        )
+        results.append(
+            instrumental.check_red_noise_snr(
+                time_btjd=t_arr,
+                detrended_flux=f_arr,
+                t0_btjd=t0_btjd,
+                duration_hours=duration_hours,
+                flux_err=fe_arr,
+                reported_snr_red=reported_snr_red,
+                cfg=vet_cfg,
+            )
+        )
+        results.append(
+            physics.check_stellar_rotation(
+                time_btjd=t_arr,
+                raw_flux=raw_f_aligned if raw_f_aligned is not None else f_arr,
+                t0_btjd=t0_btjd,
+                duration_hours=duration_hours,
+                depth_ppm=depth_ppm,
+                extra_sectors=extra_sectors,
+                cfg=vet_cfg,
             )
         )
 
@@ -1297,6 +1342,33 @@ class CampaignCheckpoint:
         tmp_sp.replace(self.survivor_packets_path)
 
 
+def extract_other_sector_raw_series(
+    best_by_sec: dict[int, Any],
+    current_sector: int,
+    max_extra: int = 4,
+) -> list[tuple[np.ndarray, np.ndarray]]:
+    """Extract quality-filtered `(time_btjd, raw_flux)` arrays from other sectors of the same star."""
+    from exomono.data import tess as tess_mod
+
+    out: list[tuple[np.ndarray, np.ndarray]] = []
+    for sec, lc in sorted(best_by_sec.items()):
+        if int(sec) == int(current_sector):
+            continue
+        t_raw = np.asarray(lc.time_btjd, dtype=float)
+        f_raw = np.asarray(lc.flux, dtype=float)
+        q_raw = (
+            np.asarray(lc.quality, dtype=np.int64)
+            if len(lc.quality) == len(t_raw)
+            else np.zeros_like(t_raw, dtype=np.int64)
+        )
+        ok = tess_mod.quality_good_mask(q_raw) & np.isfinite(t_raw) & np.isfinite(f_raw) & (f_raw > 0.0)
+        if int(np.sum(ok)) >= 25:
+            out.append((t_raw[ok], f_raw[ok]))
+            if len(out) >= max_extra:
+                break
+    return out
+
+
 def run_fast_prefilter_checks(
     tic_id: int,
     t0_btjd: float,
@@ -1307,8 +1379,11 @@ def run_fast_prefilter_checks(
     flux: Sequence[float] | np.ndarray,
     flux_err: Sequence[float] | np.ndarray | None = None,
     quality: Sequence[int] | np.ndarray | None = None,
+    raw_flux: Sequence[float] | np.ndarray | None = None,
     raw_time_btjd: Sequence[float] | np.ndarray | None = None,
     raw_quality: Sequence[int] | np.ndarray | None = None,
+    reported_snr_red: float | None = None,
+    extra_sectors: Sequence[tuple[Sequence[float] | np.ndarray, Sequence[float] | np.ndarray]] | None = None,
     sap_bkg: Sequence[float] | np.ndarray | None = None,
     pos_corr1: Sequence[float] | np.ndarray | None = None,
     pos_corr2: Sequence[float] | np.ndarray | None = None,
@@ -1343,6 +1418,11 @@ def run_fast_prefilter_checks(
     else:
         q_qual = np.zeros(t_qual.size, dtype=np.int64)
 
+    raw_f_aligned = (
+        raw_flux
+        if (raw_flux is not None and len(raw_flux) == t_arr.size)
+        else None
+    )
     checks: list[CheckResult] = [
         instrumental.check_quality_and_pointing(
             time_btjd=t_qual,
@@ -1353,7 +1433,35 @@ def run_fast_prefilter_checks(
             pos_corr1=pos_corr1 if (pos_corr1 is not None and len(pos_corr1) == t_qual.size) else None,
             pos_corr2=pos_corr2 if (pos_corr2 is not None and len(pos_corr2) == t_qual.size) else None,
             cfg=vet_cfg,
-        )
+        ),
+        instrumental.check_gap_and_ramp(
+            time_btjd=t_arr,
+            t0_btjd=t0_btjd,
+            duration_hours=duration_hours,
+            depth_ppm=depth_ppm,
+            raw_flux=raw_f_aligned,
+            raw_time_btjd=raw_time_btjd,
+            raw_quality=raw_quality,
+            cfg=vet_cfg,
+        ),
+        instrumental.check_red_noise_snr(
+            time_btjd=t_arr,
+            detrended_flux=f_arr,
+            t0_btjd=t0_btjd,
+            duration_hours=duration_hours,
+            flux_err=fe_arr,
+            reported_snr_red=reported_snr_red,
+            cfg=vet_cfg,
+        ),
+        physics.check_stellar_rotation(
+            time_btjd=t_arr,
+            raw_flux=raw_f_aligned if raw_f_aligned is not None else f_arr,
+            t0_btjd=t0_btjd,
+            duration_hours=duration_hours,
+            depth_ppm=depth_ppm,
+            extra_sectors=extra_sectors,
+            cfg=vet_cfg,
+        ),
     ]
     if ccd_events is not None:
         checks.append(

@@ -262,6 +262,22 @@ class DossierTest(absltest.TestCase):
         self.assertNotIn("<script>alert(1)</script>", idx_html)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", idx_html)
 
+    def test_render_four_panel_png_blinded_title_override(self):
+        tmpdir = Path(self.create_tempdir().full_path)
+        png_out = render_four_panel_png(
+            output_path=tmpdir / "blind_0001_4panel.png",
+            candidate_id="modea_tic298663873_s14_t1812.00",
+            t0_btjd=1812.0,
+            duration_hours=12.0,
+            depth_ppm=3000.0,
+            title_override="Blinded Candidate Diagnostic: BLIND-CAND-0001",
+            dpi=72,
+        )
+        self.assertTrue(png_out.is_file())
+        raw_bytes = png_out.read_bytes()
+        self.assertTrue(raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(raw_bytes), 5000)
+
 
 if __name__ == "__main__":
     absltest.main()

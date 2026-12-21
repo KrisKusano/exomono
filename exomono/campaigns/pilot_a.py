@@ -19,6 +19,7 @@ from exomono.agent.skeptic import run_skeptic_review
 from exomono.campaigns.pipeline_steps import (
     CampaignCheckpoint,
     build_chromaticity_and_packet_summaries,
+    extract_other_sector_raw_series,
     gather_candidate_telemetry,
     persist_vetting_results_for_candidate,
     render_candidate_dossier_bundle,
@@ -519,6 +520,7 @@ def run_pilot_a_sweep(
                     pos2_g = raw_pos2[g_ord] if raw_pos2 is not None else None
 
                     det = detrend.detrend_lightcurve(t_good, f_good, cfg=cfg.detrend)
+                    other_secs = extract_other_sector_raw_series(best_by_sec, lc.sector)
                     t_min, t_max = float(det.time_btjd[0]), float(det.time_btjd[-1])
                     vis_sec = vis_by_sec.get(lc.sector)
                     cam_id = vis_sec.camera if vis_sec is not None else 1
@@ -568,8 +570,11 @@ def run_pilot_a_sweep(
                                     flux=det.detrended_flux,
                                     flux_err=fe_norm,
                                     quality=q_good,
+                                    raw_flux=f_good,
                                     raw_time_btjd=raw_t,
                                     raw_quality=raw_q,
+                                    reported_snr_red=hit.snr_red,
+                                    extra_sectors=other_secs,
                                     sap_bkg=raw_sap_bkg,
                                     pos_corr1=raw_pos1,
                                     pos_corr2=raw_pos2,
@@ -636,6 +641,11 @@ def run_pilot_a_sweep(
                                 flux=det.detrended_flux,
                                 flux_err=fe_norm,
                                 quality=q_good,
+                                raw_flux=f_good,
+                                raw_time_btjd=raw_t,
+                                raw_quality=raw_q,
+                                reported_snr_red=hit.snr_red,
+                                extra_sectors=other_secs,
                                 sap_bkg=sap_bkg_g,
                                 pos_corr1=pos1_g,
                                 pos_corr2=pos2_g,

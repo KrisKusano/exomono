@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import os
@@ -248,6 +249,16 @@ def _strip_json_fences(text: str) -> str:
     return cleaned
 
 
+def _load_png_base64(image_path: str | Path | None) -> str | None:
+    """Read a PNG file from disk and return its base64-encoded ASCII string."""
+    if not image_path:
+        return None
+    p = Path(image_path)
+    if not p.is_file():
+        return None
+    return base64.b64encode(p.read_bytes()).decode("ascii")
+
+
 class HttpLlmSkepticBackend:
     """HTTP REST Skeptic backend supporting OpenAI, Anthropic, and Gemini APIs via `httpx`."""
 
@@ -275,16 +286,43 @@ class HttpLlmSkepticBackend:
         self._timeout_s = timeout_s
         self._temperature = temperature
 
-    def evaluate(self, packet: SkepticPacket, rubric_text: str) -> AgentVerdict:
+    def evaluate(
+        self,
+        packet: SkepticPacket,
+        rubric_text: str,
+        image_path: str | Path | None = None,
+    ) -> AgentVerdict:
+        resolved_img = image_path if image_path is not None else packet.four_panel_png_path
+        img_b64 = _load_png_base64(resolved_img)
+        # Never leak local file paths in the JSON prompt sent to the LLM.
+        packet_payload = packet.model_dump(mode="json", exclude={"four_panel_png_path"})
         user_msg = (
             "Evaluate this blinded SkepticPacket strictly under the rubric and return ONLY valid JSON "
             "matching AgentVerdict keys (candidate_id, reviewer_role, disposition, summary, key_risks, citations):\n"
-            + json.dumps(packet.model_dump(mode="json"), indent=2, sort_keys=True)
+            + json.dumps(packet_payload, indent=2, sort_keys=True)
         )
+        if img_b64 is not None:
+            user_msg += (
+                "\n\nA blinded 4-panel diagnostic PNG is attached. Visually inspect Panel 1 "
+                "(light curve, ramps, gaps, periodic spot modulation), Panel 2 (difference image "
+                "and centroid), Panel 3 (period posterior), and Panel 4 (mass limits) for any "
+                "unmodeled artifacts, while grounding all numeric claims in SkepticPacket citations."
+            )
         own = self._http is None
         client = self._http or httpx.Client(timeout=self._timeout_s)
         try:
             if self.provider == "openai":
+                user_content: Any = (
+                    [
+                        {"type": "text", "text": user_msg},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/png;base64,{img_b64}"},
+                        },
+                    ]
+                    if img_b64 is not None
+                    else user_msg
+                )
                 resp = client.post(
                     "https://api.openai.com/v1/chat/completions",
                     headers={"Authorization": f"Bearer {self.api_key}"},
@@ -294,13 +332,28 @@ class HttpLlmSkepticBackend:
                         "response_format": {"type": "json_object"},
                         "messages": [
                             {"role": "system", "content": rubric_text},
-                            {"role": "user", "content": user_msg},
+                            {"role": "user", "content": user_content},
                         ],
                     },
                 )
                 resp.raise_for_status()
                 raw_text = resp.json()["choices"][0]["message"]["content"]
             elif self.provider == "anthropic":
+                ant_content: Any = (
+                    [
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/png",
+                                "data": img_b64,
+                            },
+                        },
+                        {"type": "text", "text": user_msg},
+                    ]
+                    if img_b64 is not None
+                    else user_msg
+                )
                 resp = client.post(
                     "https://api.anthropic.com/v1/messages",
                     headers={
@@ -312,12 +365,17 @@ class HttpLlmSkepticBackend:
                         "max_tokens": 1500,
                         "temperature": self._temperature,
                         "system": rubric_text,
-                        "messages": [{"role": "user", "content": user_msg}],
+                        "messages": [{"role": "user", "content": ant_content}],
                     },
                 )
                 resp.raise_for_status()
                 raw_text = resp.json()["content"][0]["text"]
             else:
+                gem_parts: list[dict[str, Any]] = [{"text": user_msg}]
+                if img_b64 is not None:
+                    gem_parts.append(
+                        {"inlineData": {"mimeType": "image/png", "data": img_b64}}
+                    )
                 url = (
                     f"https://generativelanguage.googleapis.com/v1beta/models/"
                     f"{self.model_id}:generateContent?key={self.api_key}"
@@ -326,7 +384,7 @@ class HttpLlmSkepticBackend:
                     url,
                     json={
                         "systemInstruction": {"parts": [{"text": rubric_text}]},
-                        "contents": [{"role": "user", "parts": [{"text": user_msg}]}],
+                        "contents": [{"role": "user", "parts": gem_parts}],
                         "generationConfig": {
                             "temperature": self._temperature,
                             "responseMimeType": "application/json",
@@ -369,12 +427,18 @@ def run_skeptic_review(
     tic_id: int | None = None,
     sector: int = 0,
     run_id: str = "skeptic_audit",
+    image_path: str | Path | None = None,
 ) -> AgentVerdict:
     """Run isolated Adversarial Skeptic audit, enforce validation & FAIL gate, and optionally log to DB."""
     be = backend or DeterministicSkepticBackend()
     rubric = load_skeptic_rubric()
-    verdict = be.evaluate(packet, rubric)
-    verdict = validate_and_gate_verdict(packet, verdict)
+    eval_packet = (
+        packet.model_copy(update={"four_panel_png_path": str(image_path)})
+        if image_path is not None
+        else packet
+    )
+    verdict = be.evaluate(eval_packet, rubric)
+    verdict = validate_and_gate_verdict(eval_packet, verdict)
 
     if store is not None:
         resolved_tic = tic_id if tic_id is not None else 0

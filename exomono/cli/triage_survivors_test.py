@@ -60,7 +60,11 @@ class TriageSurvivorsTest(absltest.TestCase):
             host_radius_rsun=None,
         )
         self.assertNotEqual(status, "FAIL")
-        self.assertEqual([c.name for c in checks], ["quality_and_pointing"])
+        self.assertNotIn("transit_fit_morphology", [c.name for c in checks])
+        self.assertEqual(
+            [c.name for c in checks],
+            ["quality_and_pointing", "gap_and_ramp", "red_noise_snr", "stellar_rotation"],
+        )
 
         # When host_radius_rsun=1.0 IS explicitly known, a 17% dip (> 4 R_J) MUST FAIL.
         checks_solar, status_solar = run_fast_prefilter_checks(
@@ -106,6 +110,7 @@ class TriageSurvivorsTest(absltest.TestCase):
                     explanation="Matches confirmed planet TOI-2180 b in NEA.",
                 ),
             ],
+            four_panel_png_path="artifacts/pilot_a_dossiers/modea_tic298663873_s14_t1812.00_4panel.png",
         )
         cp.mark_done("999001")
         cp.counters["n_resolved_tic"] = 5
