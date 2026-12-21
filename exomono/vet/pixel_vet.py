@@ -15,6 +15,7 @@ Implements Phase 3a pixel-level falsification:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import threading
 from typing import Protocol, Sequence
 
 import numpy as np
@@ -137,6 +138,10 @@ class LkPrfModel:
         return arr
 
 
+_PRF_LOCK = threading.Lock()
+_PRF_CACHE: dict[tuple[int, int, int | None], PrfModel] = {}
+
+
 def load_tess_prf_model(
     camera: int | None = None,
     ccd: int | None = None,
@@ -146,17 +151,23 @@ def load_tess_prf_model(
 ) -> PrfModel:
     """Attempt to load a camera/CCD/position-dependent TESS PRF via `lkprf`.
 
-    Falls back cleanly to `GaussianPrfModel` when `lkprf` or cached PRF FITS
-    files are unavailable (e.g., offline unit tests).
+    Thread-safe and cached per `(camera, ccd, sector)`. Falls back cleanly to
+    `GaussianPrfModel` when `lkprf` or cached PRF FITS files are unavailable.
     """
     if camera is not None and ccd is not None:
-        try:
-            import lkprf  # type: ignore[import-not-found]
+        key = (int(camera), int(ccd), int(sector) if sector is not None else None)
+        with _PRF_LOCK:
+            if key in _PRF_CACHE:
+                return _PRF_CACHE[key]
+            try:
+                import lkprf  # type: ignore[import-not-found]
 
-            prf = lkprf.TESSPRF(camera=camera, ccd=ccd, sector=sector)
-            return LkPrfModel(prf)
-        except Exception:  # pylint: disable=broad-except
-            pass
+                prf = lkprf.TESSPRF(camera=camera, ccd=ccd, sector=sector)
+                model: PrfModel = LkPrfModel(prf)
+                _PRF_CACHE[key] = model
+                return model
+            except Exception:  # pylint: disable=broad-except
+                pass
     return GaussianPrfModel()
 
 

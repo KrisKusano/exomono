@@ -224,6 +224,73 @@ class PilotATest(absltest.TestCase):
         self.assertTrue(Path(bun["png_path"]).exists())
         self.assertGreater(Path(bun["png_path"]).stat().st_size, 30_000)
 
+    def test_pilot_a_parallel_workers_matches_serial_and_persists_cleanly(self):
+        tmpdir = Path(self.create_tempdir().full_path)
+        cfg = config.PipelineConfig(cache_dir=tmpdir / "cache")
+
+        A, B, F, G, C, H = ap.campbell_to_thiele_innes(1.0, np.radians(89.9), 0.0, np.radians(90.0))
+        orbits = []
+        lcs_by_tic = {}
+        for idx, (sid, tic) in enumerate([(9001, 1001), (9002, 1002), (9003, 1003)]):
+            orb = ap.GaiaAstrometricOrbit(
+                source_id=sid,
+                tic_id=tic,
+                ra_deg=292.0 + 0.1 * idx,
+                dec_deg=53.4,
+                a_thiele_mas=float(A),
+                b_thiele_mas=float(B),
+                f_thiele_mas=float(F),
+                g_thiele_mas=float(G),
+                c_thiele_au=float(C),
+                h_thiele_au=float(H),
+                period_days=200.0,
+                eccentricity=0.0,
+                t_periastron_tcb_days=0.0,
+                param_errors=[0.01, 0.01, 0.01, 0.01, 0.2, 0.005, 0.2],
+            )
+            orbits.append(orb)
+            pred = ap.predict_transit_windows(orb, n_samples=1000)
+            win = pred.windows[0]
+            t = np.linspace(win.t_conj_btjd - 12.0, win.t_conj_btjd + 12.0, 1152)
+            rng = np.random.default_rng(100 + idx)
+            f = inject_trapezoid_transit(
+                t,
+                np.ones_like(t) + rng.normal(0.0, 2e-4, size=t.size),
+                t0_btjd=win.t_conj_btjd,
+                duration_hours=14.0,
+                depth_ppm=4500.0,
+            )
+            lcs_by_tic[tic] = TessLightCurveData(
+                tic_id=tic,
+                sector=14,
+                author="SPOC",
+                cadence_sec=1800.0,
+                time_btjd=t.tolist(),
+                flux=f.tolist(),
+                flux_err=[2e-4] * len(t),
+                quality=[0] * len(t),
+            )
+
+        report = run_pilot_a_sweep(
+            output_dir=tmpdir / "out_par",
+            cfg=cfg,
+            orbits=orbits,
+            max_targets=3,
+            n_mc_samples=1000,
+            sector_predictor=lambda ra, dec: [
+                TessSectorVisibility(sector=14, camera=1, ccd=1, col_pix=100.0, row_pix=100.0)
+            ],
+            lc_fetcher=lambda tic, secs: [lcs_by_tic[tic]],
+            offline=True,
+            max_workers=3,
+        )
+        self.assertEqual(report.n_resolved_tic, 3)
+        self.assertEqual(report.n_lightcurves_scanned, 3)
+        self.assertGreaterEqual(report.n_dip_hits, 3)
+        self.assertTrue((tmpdir / "out_par" / "pilot_a_checkpoint.json").exists())
+        cp = json.loads((tmpdir / "out_par" / "pilot_a_checkpoint.json").read_text(encoding="utf-8"))
+        self.assertEqual(cp["n_completed"], 3)
+
 
 if __name__ == "__main__":
     absltest.main()

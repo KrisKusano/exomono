@@ -57,6 +57,12 @@ _FAST_PREFILTER = flags.DEFINE_boolean(
     True,
     "Run zero-network kill-switches before heavy TPF / Gaia DataLink telemetry.",
 )
+_WORKERS = flags.DEFINE_integer(
+    "workers",
+    4,
+    "Number of concurrent target workers for Mode A and Mode C sweeps (1 = serial).",
+    lower_bound=1,
+)
 
 
 def execute_campaigns(
@@ -71,6 +77,7 @@ def execute_campaigns(
     offline: bool = False,
     resume: bool = False,
     fast_prefilter: bool = True,
+    max_workers: int = 1,
 ) -> dict[str, Any]:
     """Execute selected pilot campaign(s) and persist unified summary artifacts."""
     out_dir = Path(output_dir)
@@ -99,6 +106,7 @@ def execute_campaigns(
             offline=offline,
             resume=resume,
             fast_prefilter=fast_prefilter,
+            max_workers=max_workers,
         )
         results["pilot_a"] = {
             "n_orbits_queried": rep_a.n_orbits_queried,
@@ -218,6 +226,7 @@ def execute_campaigns(
             offline=offline,
             resume=resume,
             fast_prefilter=fast_prefilter,
+            max_workers=max_workers,
         )
         results["pilot_c"] = {
             "discovered_accel_tables": rep_c.discovered_accel_tables,
@@ -249,6 +258,7 @@ def main(argv: list[str]) -> None:
         offline=bool(_OFFLINE.value),
         resume=bool(_RESUME.value),
         fast_prefilter=bool(_FAST_PREFILTER.value),
+        max_workers=int(_WORKERS.value),
     )
     if cfg.output_format == "json":
         print(json.dumps(res, indent=2))

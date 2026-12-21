@@ -68,6 +68,24 @@ class TieredCacheManagerTest(absltest.TestCase):
         self.assertIsNone(self.cache.get_path("tpf_b"))
         self.assertIsNotNone(self.cache.get_path("tpf_c"))
 
+    def test_concurrent_put_and_get_is_thread_safe(self):
+        from concurrent import futures
+
+        def _worker(i: int) -> bool:
+            key = f"tier1_k_{i}"
+            self.cache.put_bytes(
+                key,
+                f"sub/{key}.dat",
+                f"payload-{i}".encode("utf-8"),
+                cache_manager.CacheTier.TIER1_PINNED,
+            )
+            p = self.cache.get_path(key)
+            return p is not None and p.read_bytes() == f"payload-{i}".encode("utf-8")
+
+        with futures.ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(_worker, range(12)))
+        self.assertTrue(all(results))
+
 
 if __name__ == "__main__":
     absltest.main()

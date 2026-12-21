@@ -163,6 +163,46 @@ class ArchivesTest(absltest.TestCase):
             self.assertEqual(tap_calls, 1)
             self.assertEqual(asu_calls, 2)
 
+    def test_star_level_caches_deduplicate_repeated_queries(self):
+        counts = {"nasa": 0, "exofop": 0, "vizier": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "exoplanetarchive" in url:
+                counts["nasa"] += 1
+                return httpx.Response(200, json=[{"pl_name": "TOI-2180 b"}])
+            if "exofop" in url:
+                counts["exofop"] += 1
+                return httpx.Response(200, json={"ctois": [{"ctoi": "1234.01"}]})
+            counts["vizier"] += 1
+            return httpx.Response(
+                200,
+                json={"metadata": [{"name": "Type"}], "data": [["EA"]]},
+            )
+
+        http = httpx.Client(transport=httpx.MockTransport(handler))
+        with archives.ArchiveClient(http_client=http) as client:
+            p1 = client.query_confirmed_planets_by_tic(298663873)
+            p1[0]["pl_name"] = "MUTATED"
+            p2 = client.query_confirmed_planets_by_tic(298663873)
+            self.assertEqual(p2[0]["pl_name"], "TOI-2180 b")
+
+            t1 = client.query_tois_by_tic(298663873)
+            t2 = client.query_tois_by_tic(298663873)
+            self.assertEqual(len(t1), len(t2))
+
+            c1 = client.query_exofop_ctois(298663873)
+            c2 = client.query_exofop_ctois(298663873)
+            self.assertEqual(len(c1), len(c2))
+
+            v1 = client.query_vizier_cone("B/vsx/vsx", 277.94, 56.65)
+            v2 = client.query_vizier_cone("B/vsx/vsx", 277.94, 56.65)
+            self.assertEqual(len(v1), len(v2))
+
+            self.assertEqual(counts["nasa"], 2)  # 1 pscomppars + 1 toi
+            self.assertEqual(counts["exofop"], 1)
+            self.assertEqual(counts["vizier"], 1)
+
 
 if __name__ == "__main__":
     absltest.main()
