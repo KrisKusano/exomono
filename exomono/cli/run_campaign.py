@@ -60,7 +60,7 @@ _FAST_PREFILTER = flags.DEFINE_boolean(
 _WORKERS = flags.DEFINE_integer(
     "workers",
     4,
-    "Number of concurrent target workers for Mode A and Mode C sweeps (1 = serial).",
+    "Number of concurrent target workers for Mode A, Mode B, and Mode C sweeps (1 = serial).",
     lower_bound=1,
 )
 
@@ -124,7 +124,6 @@ def execute_campaigns(
             offline=offline,
         )
         eng_lcs: list[tuple[np.ndarray, np.ndarray]] = []
-        cached_lcs_by_tic: dict[int, list[tess.TessLightCurveData]] = {}
 
         if not offline and targets_b:
             with db.ExoMonoDB(cfg.db_path) as store:
@@ -134,8 +133,17 @@ def execute_campaigns(
                     max_bytes=int(cfg.cache_max_gb * 1024**3),
                 )
                 t_cli = tess.TessClient(cache=cache)
-                # Cap engineering FAR/completeness calibration to 20 representative CVZ stars
-                for tgt in targets_b[: min(20, max_targets)]:
+                # Stratified sample of up to 20 representative CVZ stars across cones/Tmag
+                # for upper-bound engineering FAR/completeness calibration.
+                pool_b = targets_b[:max_targets]
+                n_eng = min(20, len(pool_b))
+                eng_indices = (
+                    np.linspace(0, len(pool_b) - 1, num=n_eng, dtype=int).tolist()
+                    if n_eng > 0
+                    else []
+                )
+                for idx_e in dict.fromkeys(eng_indices):
+                    tgt = pool_b[idx_e]
                     try:
                         lcs = t_cli.fetch_lightcurves(
                             tic_id=tgt.tic_id,
@@ -143,7 +151,6 @@ def execute_campaigns(
                             sectors=tgt.sectors[:2] if tgt.sectors else None,
                         )
                         if lcs:
-                            cached_lcs_by_tic[tgt.tic_id] = lcs
                             for lc in lcs[:2]:
                                 arr_t = np.asarray(lc.time_btjd, dtype=float)
                                 arr_f = np.asarray(lc.flux, dtype=float)
@@ -152,7 +159,12 @@ def execute_campaigns(
                                     if len(lc.quality) == len(arr_t)
                                     else np.zeros_like(arr_t, dtype=np.int64)
                                 )
-                                good = tess.quality_good_mask(arr_q) & np.isfinite(arr_t) & np.isfinite(arr_f)
+                                good = (
+                                    tess.quality_good_mask(arr_q)
+                                    & np.isfinite(arr_t)
+                                    & np.isfinite(arr_f)
+                                    & (arr_f > 0.0)
+                                )
                                 if int(np.sum(good)) >= 100:
                                     eng_lcs.append((arr_t[good], arr_f[good]))
                     except Exception as exc:  # pylint: disable=broad-except

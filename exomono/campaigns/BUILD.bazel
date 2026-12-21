@@ -167,6 +167,7 @@ py_test(
     deps = [
         ":pilot_b",
         "//exomono:config",
+        "//exomono/cli:triage_survivors_lib",
         "//exomono/data:tess",
         "//exomono/detect:matched_filter",
         "@pypi//absl_py",
