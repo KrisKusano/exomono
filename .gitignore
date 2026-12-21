@@ -16,6 +16,8 @@ bazel-*
 cache/
 data_cache/
 outputs/
+artifacts/campaigns/
+artifacts/real_sky_eval/*.json
 *.db
 *.db-journal
 *.db-wal
