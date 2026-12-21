@@ -67,7 +67,7 @@ class TessDataTest(absltest.TestCase):
 
         with ExoMonoDB(tmpdir / "test.db") as store:
             cm = TieredCacheManager(tmpdir / "cache", db=store)
-            cli = tess.TessClient(cache=cm)
+            cli = tess.TessClient(cache=cm, prefer_direct_mast=False)
             with mock.patch(
                 "lightkurve.search_targetpixelfile",
                 return_value=[mock.Mock(download=mock.Mock(return_value=_FakeTpf()))],
@@ -101,7 +101,7 @@ class TessDataTest(absltest.TestCase):
         r_s15_qlp = _make_row("QLP", 15, 1800.0)
         r_s15_tspoc = _make_row("TESS-SPOC", 15, 1800.0)
 
-        cli = tess.TessClient(cache=None, mast_timeout_sec=30.0)
+        cli = tess.TessClient(cache=None, mast_timeout_sec=30.0, prefer_direct_mast=False)
         with mock.patch(
             "lightkurve.search_lightcurve",
             return_value=[r_s14_tglc, r_s14_qlp, r_s14_spoc20, r_s14_spoc120, r_s15_qlp, r_s15_tspoc],
@@ -128,7 +128,12 @@ class TessDataTest(absltest.TestCase):
         from unittest import mock
         from astroquery.mast import Observations
 
-        cli = tess.TessClient(cache=None, mast_timeout_sec=30.0, per_target_timeout_sec=0.15)
+        cli = tess.TessClient(
+            cache=None,
+            mast_timeout_sec=30.0,
+            per_target_timeout_sec=0.15,
+            prefer_direct_mast=False,
+        )
         self.assertLessEqual(Observations.TIMEOUT, 30)
 
         def _slow_search(*_args, **_kwargs):
@@ -138,6 +143,128 @@ class TessDataTest(absltest.TestCase):
         with mock.patch("lightkurve.search_lightcurve", side_effect=_slow_search):
             with self.assertRaises(TimeoutError):
                 cli.fetch_lightcurves(tic_id=123456)
+
+    def test_fetch_lightcurves_direct_mast_deduplicates_and_follows_redirect(self):
+        import io
+        import httpx
+        from astropy.io import fits
+
+        def _make_fits_bytes(flux_val: float) -> bytes:
+            col_t = fits.Column(name="TIME", format="D", array=np.array([1830.0, 1830.1]))
+            col_f = fits.Column(name="PDCSAP_FLUX", format="E", array=np.array([flux_val, flux_val]))
+            col_e = fits.Column(name="PDCSAP_FLUX_ERR", format="E", array=np.array([1e-4, 1e-4]))
+            col_q = fits.Column(name="QUALITY", format="J", array=np.array([0, 32]))
+            hdul = fits.HDUList([
+                fits.PrimaryHDU(),
+                fits.BinTableHDU.from_columns([col_t, col_f, col_e, col_q]),
+            ])
+            buf = io.BytesIO()
+            hdul.writeto(buf)
+            return buf.getvalue()
+
+        fits_s14 = _make_fits_bytes(1000.0)
+        fits_s15 = _make_fits_bytes(2000.0)
+        downloaded_uris: list[str] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/api/v0/invoke"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "obs_id": "hlsp_qlp_s0014",
+                                "t_exptime": 1800.0,
+                                "provenance_name": "QLP",
+                                "sequence_number": 14,
+                                "dataURL": "mast:HLSP/qlp/s14.fits",
+                            },
+                            {
+                                "obs_id": "tess_s0014_spoc",
+                                "t_exptime": 120.0,
+                                "provenance_name": "SPOC",
+                                "sequence_number": 14,
+                                "dataURL": "mast:TESS/spoc/s14.fits",
+                            },
+                            {
+                                "obs_id": "hlsp_tess-spoc_s0015",
+                                "t_exptime": 1800.0,
+                                "provenance_name": "TESS-SPOC",
+                                "sequence_number": None,
+                                "dataURL": "mast:HLSP/tess-spoc/s15.fits",
+                            },
+                        ]
+                    },
+                )
+            if request.url.path.endswith("/api/v0.1/Download/file"):
+                uri = request.url.params.get("uri", "")
+                downloaded_uris.append(uri)
+                if uri == "mast:TESS/spoc/s14.fits":
+                    return httpx.Response(302, headers={"Location": "https://s3.example/s14.fits"})
+                if uri == "mast:HLSP/tess-spoc/s15.fits":
+                    return httpx.Response(200, content=fits_s15)
+            if str(request.url) == "https://s3.example/s14.fits":
+                return httpx.Response(200, content=fits_s14)
+            return httpx.Response(404)
+
+        http_cli = httpx.Client(transport=httpx.MockTransport(_handler), follow_redirects=True)
+        try:
+            cli = tess.TessClient(cache=None, prefer_direct_mast=True, http_client=http_cli)
+            lcs = cli.fetch_lightcurves(tic_id=298663873, sectors=[14, 15])
+        finally:
+            http_cli.close()
+
+        self.assertEqual(len(lcs), 2)
+        self.assertEqual([(lc.sector, lc.author, lc.cadence_sec) for lc in lcs], [
+            (14, "SPOC", 120.0),
+            (15, "TESS-SPOC", 1800.0),
+        ])
+        self.assertEqual(downloaded_uris, ["mast:TESS/spoc/s14.fits", "mast:HLSP/tess-spoc/s15.fits"])
+        self.assertEqual(lcs[0].quality, [0, 32])
+
+    def test_fetch_tpf_path_direct_mast(self):
+        from pathlib import Path
+        import httpx
+        from exomono.storage.cache_manager import TieredCacheManager
+        from exomono.storage.db import ExoMonoDB
+
+        tmpdir = Path(self.create_tempdir().full_path)
+        requested_uris: list[str] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/api/v0/invoke"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "obs_id": "tess_s0040",
+                                "t_exptime": 120.0,
+                                "provenance_name": "SPOC",
+                                "sequence_number": 40,
+                                "dataURL": "mast:TESS/product/tess-s0040-s_lc.fits",
+                            }
+                        ]
+                    },
+                )
+            if request.url.path.endswith("/api/v0.1/Download/file"):
+                requested_uris.append(request.url.params.get("uri", ""))
+                return httpx.Response(200, content=b"FAKE_FITS_TPF_BYTES")
+            return httpx.Response(404)
+
+        http_cli = httpx.Client(transport=httpx.MockTransport(_handler), follow_redirects=True)
+        try:
+            with ExoMonoDB(tmpdir / "test.db") as store:
+                cm = TieredCacheManager(tmpdir / "cache", db=store)
+                cli = tess.TessClient(cache=cm, prefer_direct_mast=True, http_client=http_cli)
+                p = cli.fetch_tpf_path(298663873, 40)
+        finally:
+            http_cli.close()
+
+        self.assertIsNotNone(p)
+        self.assertTrue(p.exists())
+        self.assertEqual(p.read_bytes(), b"FAKE_FITS_TPF_BYTES")
+        self.assertEqual(requested_uris, ["mast:TESS/product/tess-s0040-s_tp.fits"])
 
 
 if __name__ == "__main__":

@@ -30,6 +30,8 @@ py_library(
         "//exomono:constants",
         "//exomono/storage:cache_manager",
         "@pypi//absl_py",
+        "@pypi//astropy",
+        "@pypi//httpx",
         "@pypi//lightkurve",
         "@pypi//numpy",
         "@pypi//pandas",

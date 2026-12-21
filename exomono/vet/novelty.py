@@ -92,8 +92,12 @@ def check_novelty_extended(
     warnings: list[str] = []
 
     if archive_client is not None:
-        base_report = archive_client.check_novelty(tic_id, ra_deg, dec_deg)
-        warnings.extend(base_report.warnings)
+        try:
+            base_report = archive_client.check_novelty(tic_id, ra_deg, dec_deg)
+            warnings.extend(base_report.warnings)
+        except Exception as exc:  # pylint: disable=broad-except
+            warnings.append(f"Base novelty lookup unavailable: {exc}")
+            base_report = NoveltyReport(tic_id=tic_id, status="NOVEL", warnings=[str(exc)])
     else:
         base_report = NoveltyReport(tic_id=tic_id, status="NOVEL")
 

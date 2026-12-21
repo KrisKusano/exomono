@@ -547,8 +547,16 @@ class ArchiveClient:
     ) -> NoveltyReport:
         """Aggregate confirmed-planet, TOI, SIMBAD EB/variable, and SciX checks."""
         warnings: list[str] = []
-        confirmed = self.query_confirmed_planets_by_tic(tic_id)
-        tois = self.query_tois_by_tic(tic_id)
+        confirmed: list[dict[str, Any]] = []
+        try:
+            confirmed = self.query_confirmed_planets_by_tic(tic_id)
+        except Exception as exc:  # pylint: disable=broad-except
+            warnings.append(f"NASA Exoplanet Archive (pscomppars) unavailable: {exc}")
+        tois: list[dict[str, Any]] = []
+        try:
+            tois = self.query_tois_by_tic(tic_id)
+        except Exception as exc:  # pylint: disable=broad-except
+            warnings.append(f"NASA Exoplanet Archive (TOI) unavailable: {exc}")
         simbad_rows: list[dict[str, Any]] = []
         try:
             simbad_rows = self.query_simbad_otypes(ra_deg, dec_deg)
