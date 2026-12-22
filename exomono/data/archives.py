@@ -23,6 +23,7 @@ NASA_EXOPLANET_TAP_URL = "https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
 VIZIER_TAP_URL = "https://tapvizier.cds.unistra.fr/TAPVizieR/tap/sync"
 VIZIER_ASU_FALLBACK_URL = "https://vizier.cfa.harvard.edu/viz-bin/asu-tsv"
 EXOFOP_TARGET_URL = "https://exofop.ipac.caltech.edu/tess/target.php"
+EXOFOP_CTOI_DOWNLOAD_URL = "https://exofop.ipac.caltech.edu/tess/download_ctoi.php"
 ZTF_LIGHTCURVE_URL = "https://irsa.ipac.caltech.edu/cgi-bin/ZTF/nph_light_curves"
 ASASSN_SKYPATROL_URL = "https://asas-sn.osu.edu/photometry"
 DASCH_API_URL = "https://starglass.cfa.harvard.edu/dasch/api/v1/lightcurve"
@@ -452,6 +453,28 @@ class ArchiveClient:
         with self._lock:
             self._exofop_ctois_cache[key] = [dict(r) for r in rows]
         return rows
+
+    def query_all_exofop_ctoi_tics(self) -> set[int]:
+        """Bulk-download all ExoFOP-TESS Community TOI (CTOI) TIC IDs in a single request."""
+        with self._semaphore:
+            resp = self._http.get(
+                EXOFOP_CTOI_DOWNLOAD_URL,
+                params={"sort": "ctoi", "output": "csv"},
+            )
+            resp.raise_for_status()
+            text = resp.text
+        tics: set[int] = set()
+        for row in _parse_csv_rows(text):
+            raw = row.get("tic id") or row.get("tic") or row.get("tid")
+            if raw in (None, ""):
+                continue
+            try:
+                tid = int(str(raw).strip())
+            except (TypeError, ValueError):
+                continue
+            if tid > 0:
+                tics.add(tid)
+        return tics
 
     def query_binnenfeld26_matches(
         self,
