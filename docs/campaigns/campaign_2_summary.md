@@ -7,12 +7,12 @@
 
 ## 1. Campaign 2 Throughput & Yield
 
-| Stage | Selection Strategy | Targets Scanned | TESS LCs Scanned | Raw Dip Hits | Non-`FAIL` Survivors | Blinded Neon `CANDIDATE` | Post-Deep-Dive Surviving Candidates |
-|---|---|---:|---:|---:|---:|---:|---:|
-| **Mode A** (`pilot_a`) | 5,400 Gaia DR4 orbits → 468 edge-on prob-pass | 390 | 916 | 395 | 8 | 0 | 0 |
-| **Mode C** (`pilot_c`) | 1,800 Gaia DR4 + HGCA astrometric accelerators | 1,760 | 4,054 | 2,241 | 79 | 6 | **2** (`TIC 236062374`, `TIC 174196657`) |
-| **Mode B** (`pilot_b`) | 2,000 bright Northern + Southern CVZ dwarfs (`T ≤ 11`, `log g ≥ 3.5`) | 2,000 | 7,891 | 12,326 | 5 | 2 | **1** (`TIC 232612846`, needs TPF check) + **1** novel periodic EB (`TIC 233618585`) |
-| **Total** | | **4,150** | **12,861** | **14,962** | **92** | **8** | **3** (`2` strong + `1` pending TPF) + **1** novel periodic EB |
+| Stage | Selection Strategy | Targets Scanned | TESS LCs Scanned | Raw Dip Hits | Non-`FAIL` Survivors | Blinded Neon `CANDIDATE` | Post-Follow-Up Surviving Candidates |
+|---|---|---:|---:|---:|---:|---:|---|
+| **Mode A** (`pilot_a`) | 5,400 Gaia DR4 orbits → 468 edge-on prob-pass | 390 | 916 | 395 | 8 | 0 | `0` |
+| **Mode C** (`pilot_c`) | 1,800 Gaia DR4 + HGCA astrometric accelerators | 1,760 | 4,054 | 2,241 | 79 | 6 | `0` (`2` falsified on TPF follow-up) |
+| **Mode B** (`pilot_b`) | 2,000 bright Northern + Southern CVZ dwarfs (`T ≤ 11`, `log g ≥ 3.5`) | 2,000 | 7,891 | 12,326 | 5 | 2 | `0` (`1` falsified on TPF follow-up) + **1** novel periodic EB (`TIC 233618585`) |
+| **Total** | | **4,150** | **12,861** | **14,962** | **92** | **8** | **0** single-transit planets (**1** novel periodic EB) |
 
 - **Vetting hardening impact:** Non-`FAIL` survivor rate dropped **7.6×** compared to Campaign 1 (`16.9%` → `2.2%` per star) while scaling target volume **5.7×**.
 - **Mode B CCD-coincidence impact:** `11,986 / 12,326 (97.2%)` raw FFI triggers were eliminated immediately by real `(camera, ccd)` coincidence.

@@ -7,6 +7,7 @@ import datetime
 import json
 import math
 from pathlib import Path
+import time
 from typing import Any, Callable, Sequence
 
 import httpx
@@ -207,6 +208,29 @@ def _opt_float(val: Any) -> float | None:
         return None
 
 
+MODE_B_CVZ_FIELDS: tuple[tuple[float, float], ...] = (
+    # Interleaved Northern (NEP RA=270, Dec=+66.56) and Southern (SEP RA=90, Dec=-66.56,
+    # avoiding dense LMC core near RA=80.9, Dec=-69.8) 1.8-deg non-overlapping cones
+    # (minimum pairwise great-circle separation >= 3.84 deg > 2 * 1.8 deg).
+    (270.0, 66.56),
+    (98.0, -70.00),
+    (258.0, 68.50),
+    (102.0, -65.00),
+    (282.0, 64.50),
+    (92.0, -61.50),
+    (270.0, 70.50),
+    (108.0, -68.50),
+    (270.0, 62.50),
+    (106.0, -61.00),
+    (255.0, 64.50),
+    (86.0, -59.00),
+    (285.0, 68.50),
+    (114.0, -64.50),
+    (256.0, 72.50),
+    (96.0, -74.00),
+)
+
+
 def select_mode_b_targets(
     max_targets: int = 25,
     max_tmag: float = 11.0,
@@ -226,29 +250,10 @@ def select_mode_b_targets(
         rows = list(supplied_rows)
     elif not offline:
         # Query TIC v8.2 via CfA ASU-TSV across 16 non-overlapping 1.8-deg Northern/Southern TESS CVZ cones
-        # (1.8-deg cones return ~150 bright dwarfs in ~12-15s each; 4 concurrent workers fetch 2,000+ stars in <60s).
-        cvz_fields = (
-            # Northern CVZ (around NEP RA=270, Dec=+66.56)
-            (270.0, 66.56),
-            (258.0, 68.50),
-            (282.0, 64.50),
-            (270.0, 70.50),
-            (270.0, 62.50),
-            (255.0, 64.50),
-            (285.0, 68.50),
-            (262.0, 72.50),
-            # Southern CVZ (around SEP RA=90, Dec=-66.56, avoiding dense LMC core near RA=80, Dec=-69)
-            (98.0, -70.00),
-            (102.0, -65.00),
-            (92.0, -61.50),
-            (108.0, -68.50),
-            (106.0, -61.00),
-            (86.0, -59.00),
-            (114.0, -64.50),
-            (96.0, -74.00),
-        )
-        # Keep cone count proportional to max_targets so small unit tests stay fast
-        n_cones = min(len(cvz_fields), max(4, math.ceil(max_targets / 120)))
+        # (1.8-deg cones return ~150 bright dwarfs in ~12-15s each; 2 concurrent workers fetch 2,000+ stars).
+        cvz_fields = MODE_B_CVZ_FIELDS
+        # Keep cone count proportional to max_targets (with ~20% headroom) so small unit tests stay fast
+        n_cones = min(len(cvz_fields), max(4, math.ceil(max_targets / 100)))
         active_cones = cvz_fields[:n_cones]
         owns_http = http_client is None
         h_cli = http_client or httpx.Client(timeout=30.0)
@@ -295,7 +300,9 @@ def select_mode_b_targets(
                         return cone_rows, None
                     except Exception as exc:  # pylint: disable=broad-except
                         last_exc = exc
-                        if attempt == 0 and http_client is None:
+                        if attempt == 0:
+                            if owns_http:
+                                time.sleep(1.0)
                             continue
                         break
                 return [], f"TIC v8.2 query warning at ({ra_f}, {dec_f}): {last_exc}"
@@ -362,13 +369,16 @@ def select_mode_b_targets(
             q_decs: list[float] = []
             seen_q: set[int] = set()
             for r in rows:
-                t_val = r.get("ID") if r.get("ID") is not None else r.get("tic_id")
+                t_val = r.get("ID") or r.get("tic_id") or r.get("TIC")
                 ra_v = _opt_float(r.get("ra") if r.get("ra") is not None else r.get("ra_deg"))
                 dec_v = _opt_float(r.get("dec") if r.get("dec") is not None else r.get("dec_deg"))
                 if t_val is None or ra_v is None or dec_v is None:
                     continue
-                tid_i = int(t_val)
-                if tid_i in seen_q:
+                try:
+                    tid_i = int(t_val)
+                except (TypeError, ValueError):
+                    continue
+                if tid_i <= 0 or tid_i in seen_q:
                     continue
                 seen_q.add(tid_i)
                 q_ids.append(tid_i)
@@ -391,15 +401,31 @@ def select_mode_b_targets(
     own_a = archive_client is None and not offline and known_toi_tics is None
     a_cli = archive_client or (ArchiveClient(timeout_sec=15.0) if own_a else None)
     eff_toi_tics: set[int] | None = set(known_toi_tics) if known_toi_tics is not None else None
-    if eff_toi_tics is None and own_a and a_cli is not None:
+    if eff_toi_tics is None and not offline and a_cli is not None:
         try:
             toi_rows = a_cli.query_nasa_exoplanet_archive(
                 "SELECT DISTINCT tid FROM toi WHERE tid IS NOT NULL"
             )
-            eff_toi_tics = {int(r["tid"]) for r in toi_rows if r.get("tid") is not None}
+            parsed_tois: set[int] = set()
+            for tr in toi_rows:
+                raw_tid = tr.get("tid")
+                if raw_tid in (None, ""):
+                    continue
+                try:
+                    parsed_tois.add(int(raw_tid))
+                except (TypeError, ValueError):
+                    continue
+            eff_toi_tics = parsed_tois
         except Exception as exc:  # pylint: disable=broad-except
             warnings.append(f"Bulk TOI exclusion fetch failed ({exc}); falling back to per-TIC check.")
             eff_toi_tics = None
+        if eff_toi_tics is not None:
+            try:
+                eff_toi_tics |= a_cli.query_all_exofop_ctoi_tics()
+            except Exception as exc:  # pylint: disable=broad-except
+                warnings.append(
+                    f"Bulk ExoFOP CTOI exclusion fetch failed ({exc}); continuing with bulk TOI exclusion only."
+                )
 
     try:
         for r in rows:
@@ -423,7 +449,8 @@ def select_mode_b_targets(
                 continue
 
             if batch_sectors_by_tic is not None:
-                secs = batch_sectors_by_tic.get(tic, [])
+                batch_secs = batch_sectors_by_tic.get(tic, [])
+                secs = batch_secs if batch_secs else [int(s) for s in r.get("sectors", [])]
             else:
                 try:
                     vis = pred_fn(ra, dec)
@@ -644,7 +671,8 @@ def run_engineering_pilot(
             recovered = 0
             snrs: list[float] = []
             for trial in range(n_trials_per_cell):
-                base_t, base_f = clean_lcs[trial % len(clean_lcs)]
+                lc_idx = int(rng.integers(0, len(clean_lcs))) if len(clean_lcs) > n_trials_per_cell else (trial % len(clean_lcs))
+                base_t, base_f = clean_lcs[lc_idx]
                 t0_inj = _draw_gap_safe_t0(base_t, dur_d, rng)
                 inj_f = matched_filter.inject_trapezoid_transit(
                     base_t,
@@ -668,7 +696,7 @@ def run_engineering_pilot(
                     recovered += 1
                     snrs.append(matched[0].snr_red)
                 else:
-                    snrs.append(hits[0].snr_red if hits else 0.0)
+                    snrs.append(0.0)
 
             cells.append(
                 CompletenessCell(

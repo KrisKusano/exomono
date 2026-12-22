@@ -11,6 +11,7 @@ from PIL import Image
 
 from exomono import config
 from exomono.campaigns.pilot_b import (
+    MODE_B_CVZ_FIELDS,
     MODE_B_SELECTION_BIAS_NOTE,
     ModeBTarget,
     pilot_b_extended_configs,
@@ -18,6 +19,7 @@ from exomono.campaigns.pilot_b import (
     run_scaled_ffi_sweep,
     select_mode_b_targets,
 )
+from exomono.data.archives import ArchiveClient
 from exomono.data.tess import TessLightCurveData, TessSectorVisibility
 from exomono.detect.matched_filter import inject_trapezoid_transit
 
@@ -287,6 +289,117 @@ class PilotBTest(absltest.TestCase):
         self.assertGreaterEqual(len(raw_pkts), 1)
         merged = triage_survivors.merge_survivor_packets(tmpdir / "o3", tmpdir / "triage")
         self.assertEqual(len(merged), len(raw_pkts))
+
+    def test_cvz_cones_non_overlapping_interleaved_and_bulk_toi_ctoi_exclusion(self):
+        import math
+
+        # 1. Verify all 16 1.8-deg CVZ cones are strictly non-overlapping (sep >= 3.6 deg)
+        #    and interleaved between Northern (dec > 0) and Southern (dec < 0) hemispheres.
+        self.assertEqual(len(MODE_B_CVZ_FIELDS), 16)
+        for i in range(len(MODE_B_CVZ_FIELDS)):
+            self.assertEqual(MODE_B_CVZ_FIELDS[i][1] > 0.0, i % 2 == 0)
+            ra1, dec1 = map(math.radians, MODE_B_CVZ_FIELDS[i])
+            for j in range(i + 1, len(MODE_B_CVZ_FIELDS)):
+                ra2, dec2 = map(math.radians, MODE_B_CVZ_FIELDS[j])
+                cos_sep = (
+                    math.sin(dec1) * math.sin(dec2)
+                    + math.cos(dec1) * math.cos(dec2) * math.cos(ra1 - ra2)
+                )
+                sep_deg = math.degrees(math.acos(max(-1.0, min(1.0, cos_sep))))
+                self.assertGreaterEqual(sep_deg, 3.6)
+
+        # 2. Verify transient VizieR cone error retries once and bulk TOI + CTOI exclusion works in O(1)
+        tsv_body = "\n".join([
+            "# TIC v8.2 mock",
+            "TIC\tRAJ2000\tDEJ2000\tTmag\tlogg\tRad\tMass\trho\tTeff\tPlx\tGAIA\tS/G\tDisp",
+            "---\t---\t---\t---\t---\t---\t---\t---\t---\t---\t---\t---\t---",
+            "5001\t270.0\t66.5\t9.8\t4.4\t1.0\t1.0\t1.0\t5800\t10.0\t1633005001\tSTAR\t",
+            "5002\t270.1\t66.5\t9.9\t4.4\t1.0\t1.0\t1.0\t5800\t10.0\t1633005002\tSTAR\t",
+            "5003\t270.2\t66.5\t10.0\t4.4\t1.0\t1.0\t1.0\t5800\t10.0\t1633005003\tSTAR\t",
+        ])
+        vizier_calls = {"count": 0}
+
+        def vizier_handler(_request: httpx.Request) -> httpx.Response:
+            vizier_calls["count"] += 1
+            if vizier_calls["count"] == 1:
+                return httpx.Response(503, text="transient error")
+            return httpx.Response(200, text=tsv_body)
+
+        archive_calls = {"toi": 0, "ctoi": 0}
+
+        def archive_handler(request: httpx.Request) -> httpx.Response:
+            url_str = str(request.url)
+            if "exoplanetarchive" in url_str:
+                archive_calls["toi"] += 1
+                return httpx.Response(200, json=[{"tid": 5002}, {"tid": "bad"}])
+            if "download_ctoi.php" in url_str:
+                archive_calls["ctoi"] += 1
+                return httpx.Response(200, text="TIC ID,CTOI\n5003,5003.01\n")
+            raise AssertionError(f"Unexpected per-TIC archive request: {url_str}")
+
+        with (
+            httpx.Client(transport=httpx.MockTransport(vizier_handler)) as hcli,
+            httpx.Client(transport=httpx.MockTransport(archive_handler)) as a_http,
+            ArchiveClient(http_client=a_http) as acli,
+        ):
+            targets, warns = select_mode_b_targets(
+                max_targets=10,
+                archive_client=acli,
+                sector_predictor=lambda ra, dec: [
+                    TessSectorVisibility(sector=s, camera=2, ccd=3, col_pix=10.0, row_pix=10.0)
+                    for s in (14, 15, 16)
+                ],
+                http_client=hcli,
+            )
+
+        self.assertEqual(warns, [])
+        self.assertEqual([t.tic_id for t in targets], [5001])
+        self.assertEqual(archive_calls["toi"], 1)
+        self.assertEqual(archive_calls["ctoi"], 1)
+        self.assertGreaterEqual(vizier_calls["count"], 5)  # 4 cones + 1 retry
+
+    def test_batch_tess_point_handles_malformed_id_and_preserves_sectors_fallback(self):
+        # >25 supplied rows triggers the vectorized batch tess-point path
+        supplied = [
+            {
+                "ID": "" if i == 0 else (9000 + i),
+                "ra": 270.0 + 0.01 * i,
+                "dec": 66.56,
+                "Tmag": 9.5,
+                "logg": 4.4,
+                "sectors": [14, 15, 16],
+            }
+            for i in range(30)
+        ]
+        # Add one star with RA/Dec outside TESS coverage or zero sectors? Use valid CVZ + malformed row
+        targets, warns = select_mode_b_targets(
+            max_targets=30,
+            supplied_rows=supplied,
+            known_toi_tics=set(),
+            offline=True,
+        )
+        self.assertEqual(warns, [])
+        self.assertEqual(len(targets), 29)
+        self.assertTrue(all(t.n_sectors >= 3 for t in targets))
+
+    def test_engineering_pilot_unrecovered_snr_not_polluted_by_unrelated_dip(self):
+        tmpdir = Path(self.create_tempdir().full_path)
+        rng = np.random.default_rng(123)
+        t = np.linspace(1900.0, 1927.0, 1296)
+        # Light curve with a huge pre-existing deep dip near t=1905 (SNR >> 20)
+        f = 1.0 + rng.normal(0.0, 5e-4, size=t.size)
+        f[np.abs(t - 1905.0) <= 0.15] -= 0.05
+        eng = run_engineering_pilot(
+            lightcurves=[(t, f)],
+            output_dir=tmpdir / "eng_unrec",
+            durations_grid_hours=(4.0,),
+            depths_grid_ppm=(10.0,),  # undetectable 10 ppm dip -> 0% recovery
+            n_trials_per_cell=3,
+            seed=123,
+        )
+        cell = eng.completeness_grid[0]
+        self.assertEqual(cell.n_recovered, 0)
+        self.assertEqual(cell.median_snr_red, 0.0)
 
 
 if __name__ == "__main__":
