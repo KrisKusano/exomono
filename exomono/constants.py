@@ -47,12 +47,15 @@ FLAG_DESAT = 32  # Bit 6 (reaction wheel momentum dump)
 FLAG_MANUAL_EXCLUDE = 128  # Bit 8
 FLAG_IMPULSIVE_OUTLIER = 512  # Bit 10
 FLAG_ARGABRIGHTENING_ON_CCD = 1024  # Bit 11
-FLAG_STRAYLIGHT = 2048  # Bit 12 (usable photometry -> WARN, not hard FAIL)
+FLAG_STRAYLIGHT = 2048  # Bit 12 (usable photometry -> WARN at >=50%, FAIL at >=90%)
 FLAG_SCATTERED_LIGHT = 4096  # Bit 13 (SPOC ScatteredLightExclude)
+# MIT QLP custom quality flag (Bit 30 = 2^30 = 1073741824): LowPrecision / stray-light
+# compromised cadence (Huang et al. 2020; Kunimoto et al. 2021).
+FLAG_QLP_LOW_PRECISION = 1 << 30
 
 # Severe cadence quality flags that invalidate photometry in-transit.
 # Excludes Bit 6 (Desat, handled with a +/- buffer) and Bit 12 (Straylight,
-# handled as WARN unless paired with a SAP_BKG spike).
+# handled separately: WARN at >=50% and FAIL at >=90% in-transit).
 FLAG_SEVERE_MASK = (
     FLAG_ATTITUDE_TWEAK
     | FLAG_SAFE_MODE
@@ -64,3 +67,9 @@ FLAG_SEVERE_MASK = (
     | FLAG_ARGABRIGHTENING_ON_CCD
     | FLAG_SCATTERED_LIGHT
 )
+
+# Shared photometry/TPF cadence exclusion mask (matches TessQualityFlags.DEFAULT_BITMASK
+# treatment of Bit 12 Straylight & Bit 13 ScatteredLight so pixel/cross-pipeline vetting
+# still evaluates dips inside straylight/scattered-light windows while excluding severe
+# pointing/desat faults).
+FLAG_TPF_PHOTOMETRY_BAD_MASK = (FLAG_SEVERE_MASK | FLAG_DESAT) & ~FLAG_SCATTERED_LIGHT

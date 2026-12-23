@@ -27,8 +27,10 @@ from exomono.constants import (
     BTJD_OFFSET,
     DEFAULT_TESS_SATURATION_TMAG,
     FLAG_DESAT,
+    FLAG_QLP_LOW_PRECISION,
     FLAG_SEVERE_MASK,
     FLAG_STRAYLIGHT,
+    FLAG_TPF_PHOTOMETRY_BAD_MASK,
 )
 from exomono.data.archives import ArchiveClient, SkyBoTMatch
 from exomono.vet.schema import CheckResult, CheckStatus
@@ -303,6 +305,7 @@ def check_quality_and_pointing(
     t0_btjd: float,
     duration_hours: float,
     quality: Sequence[int] | np.ndarray | None = None,
+    flux: Sequence[float] | np.ndarray | None = None,
     sap_bkg: Sequence[float] | np.ndarray | None = None,
     mom_centr1: Sequence[float] | np.ndarray | None = None,
     mom_centr2: Sequence[float] | np.ndarray | None = None,
@@ -341,10 +344,11 @@ def check_quality_and_pointing(
     reasons: list[str] = []
     sub_statuses: list[CheckStatus] = []
 
-    # 1. Momentum dump (Bit 6 = 32), severe quality flags, and Bit 12 Straylight.
+    # 1. Momentum dump (Bit 6 = 32), severe quality flags, Bit 12 Straylight, and QLP Bit 30.
     nearest_desat_hours: float | None = None
     severe_flag_frac: float = 0.0
     straylight_frac: float = 0.0
+    qlp_low_precision_frac: float = 0.0
     if quality is not None and len(quality) == len(t):
         q_sorted = np.asarray(quality, dtype=np.int64)[idx_valid]
         desat_t = t_sorted[(q_sorted & FLAG_DESAT) != 0]
@@ -373,16 +377,47 @@ def check_quality_and_pointing(
                 )
             stray_in = int(np.sum((q_sorted[in_mask] & FLAG_STRAYLIGHT) != 0))
             straylight_frac = stray_in / float(n_in)
-            if straylight_frac >= 0.5:
+            if straylight_frac >= 0.90:
+                sub_statuses.append("FAIL")
+                reasons.append(
+                    f"{100.0 * straylight_frac:.0f}% of in-transit cadences flagged continuous Straylight (Bit 12 >= 90%)"
+                )
+            elif straylight_frac >= 0.50:
                 sub_statuses.append("WARN")
                 reasons.append(
                     f"{100.0 * straylight_frac:.0f}% of in-transit cadences flagged Straylight (Bit 12)"
                 )
+            qlp_lp_in = int(np.sum((q_sorted[in_mask] & FLAG_QLP_LOW_PRECISION) != 0))
+            qlp_low_precision_frac = qlp_lp_in / float(n_in)
+            if qlp_low_precision_frac >= 0.75:
+                sub_statuses.append("FAIL")
+                reasons.append(
+                    f"{100.0 * qlp_low_precision_frac:.0f}% of in-transit cadences flagged QLP LowPrecision/Straylight (Bit 30 >= 75%)"
+                )
+            elif qlp_low_precision_frac >= 0.50:
+                sub_statuses.append("WARN")
+                reasons.append(
+                    f"{100.0 * qlp_low_precision_frac:.0f}% of in-transit cadences flagged QLP LowPrecision/Straylight (Bit 30)"
+                )
 
-    # 2. Orbit / sector edge proximity (split on gaps > break_tol = sector_edge_buffer_days).
-    gap_thresh = max(cfg.sector_edge_buffer_days, 0.5)
-    split_indices = np.where(np.diff(t_sorted) > gap_thresh)[0] + 1
-    segments = np.split(t_sorted, split_indices)
+    # 2. Orbit / sector edge proximity.
+    # Exclude bad-quality and NaN/non-positive flux cadences when locating true
+    # photometric segment boundaries (fixes trailing NaN/ManualExclude/ScatteredLight
+    # cadences masking sector edges, e.g., TIC 331507855 S17), and split on gaps
+    # > min(cfg.downlink_gap_days, 0.18) so Extended Mission 2 ~0.218 d perigee
+    # downlink gaps (Sectors 56-109, e.g., TIC 5849443 S62/S63) properly break segments.
+    edge_good = np.ones(t_sorted.size, dtype=bool)
+    if quality is not None and len(quality) == len(t):
+        q_sorted_edge = np.asarray(quality, dtype=np.int64)[idx_valid]
+        edge_good &= (q_sorted_edge & (FLAG_SEVERE_MASK | FLAG_DESAT)) == 0
+    if flux is not None and len(flux) == len(t):
+        f_sorted_edge = np.asarray(flux, dtype=float)[idx_valid]
+        edge_good &= np.isfinite(f_sorted_edge) & (f_sorted_edge > 0.0)
+    t_seg = t_sorted[edge_good] if int(np.sum(edge_good)) >= 2 else t_sorted
+
+    gap_thresh = min(float(cfg.downlink_gap_days), 0.18)
+    split_indices = np.where(np.diff(t_seg) > gap_thresh)[0] + 1
+    segments = np.split(t_seg, split_indices)
     seg_for_t0 = min(
         segments,
         key=lambda seg: min(abs(seg[0] - t0_btjd), abs(seg[-1] - t0_btjd))
@@ -392,10 +427,27 @@ def check_quality_and_pointing(
     dist_left_days = float(t_start - seg_for_t0[0])
     dist_right_days = float(seg_for_t0[-1] - t_end)
     min_edge_days = min(dist_left_days, dist_right_days)
+    # Measure ingress/egress coverage within seg_for_t0 so clean complete transits near
+    # an orbit edge (e.g., TOI-5678 b) remain WARN while truncated/partial edge dips FAIL.
+    seg_dt = np.diff(seg_for_t0) if seg_for_t0.size >= 2 else np.array([1.0 / 48.0])
+    seg_short_dt = seg_dt[(seg_dt > 0.0) & (seg_dt < 0.25)]
+    seg_cad = float(np.median(seg_short_dt)) if seg_short_dt.size > 0 else (1.0 / 48.0)
+    edge_span = 0.30 * dur_days
+    exp_edge_pts = max(edge_span / max(seg_cad, 1e-5), 1.0)
+    ing_cov = float(min(1.0, np.sum((seg_for_t0 >= t_start) & (seg_for_t0 <= t_start + edge_span)) / exp_edge_pts))
+    eg_cov = float(min(1.0, np.sum((seg_for_t0 >= t_end - edge_span) & (seg_for_t0 <= t_end)) / exp_edge_pts))
+    has_full_ing_eg = (ing_cov >= 0.80) and (eg_cov >= 0.80)
+
     if min_edge_days < 0.0:
-        sub_statuses.append("WARN")
+        sub_statuses.append("FAIL")
         reasons.append(
-            f"transit truncated by orbit/sector gap (edge margin {min_edge_days:.2f} d)"
+            f"transit truncated by orbit/sector boundary (edge margin {min_edge_days:.2f} d)"
+        )
+    elif min_edge_days < 0.25 and not has_full_ing_eg:
+        sub_statuses.append("FAIL")
+        reasons.append(
+            f"extreme orbit-edge dip ({min_edge_days:.2f} d < 0.25 d) without full ingress/egress "
+            f"(ing_cov={ing_cov:.2f}, eg_cov={eg_cov:.2f})"
         )
     elif min_edge_days < cfg.sector_edge_buffer_days:
         sub_statuses.append("WARN")
@@ -495,7 +547,10 @@ def check_quality_and_pointing(
             "nearest_desat_hours": nearest_desat_hours,
             "severe_quality_frac": float(severe_flag_frac),
             "straylight_frac": float(straylight_frac),
+            "qlp_low_precision_frac": float(qlp_low_precision_frac),
             "min_orbit_edge_days": float(min_edge_days),
+            "edge_ingress_cov": float(ing_cov),
+            "edge_egress_cov": float(eg_cov),
             "sap_bkg_zscore": bkg_zscore,
             "pointing_zscore": pointing_zscore,
             "pointing_source": pointing_source,
@@ -721,12 +776,12 @@ def check_gap_and_ramp(
                     np.any((desat_t >= max_gap_start - 0.10) & (desat_t <= max_gap_end + 0.10))
                 )
 
-    # 2. Proximity to major downlink/orbit gaps (>= cfg.downlink_gap_days) & local raw-flux ramp.
+    # 2. Proximity to major downlink/orbit gaps (>= cfg.downlink_gap_days) & sector edges + local raw-flux ramp.
     dl_indices = np.flatnonzero(dt >= cfg.downlink_gap_days)
     post_downlink_days: float | None = None
     pre_downlink_days: float | None = None
-    seg_start = float("-inf")
-    seg_end = float("inf")
+    seg_start = float(t_sorted[0])
+    seg_end = float(t_sorted[-1])
     for gi in dl_indices:
         gap_end = float(t_right[gi])
         gap_start = float(t_left[gi])
@@ -741,13 +796,23 @@ def check_gap_and_ramp(
                 pre_downlink_days = d_pre
                 seg_end = gap_start
 
-    min_downlink_days: float | None = None
-    if post_downlink_days is not None and pre_downlink_days is not None:
-        min_downlink_days = min(post_downlink_days, pre_downlink_days)
-    elif post_downlink_days is not None:
-        min_downlink_days = post_downlink_days
-    elif pre_downlink_days is not None:
-        min_downlink_days = pre_downlink_days
+    # Margin from transit interval [t_start, t_end] to nearest orbit/sector segment boundary.
+    edge_to_boundary_days = float(min(t_start - seg_start, seg_end - t_end))
+    edge_to_downlink_days: float | None = None
+    if post_downlink_days is not None or pre_downlink_days is not None:
+        dl_edges: list[float] = []
+        if post_downlink_days is not None:
+            dl_edges.append(float(t_start - seg_start))
+        if pre_downlink_days is not None:
+            dl_edges.append(float(seg_end - t_end))
+        edge_to_downlink_days = min(dl_edges)
+
+    boundary_dists: list[float] = [edge_to_boundary_days]
+    if post_downlink_days is not None:
+        boundary_dists.append(post_downlink_days)
+    if pre_downlink_days is not None:
+        boundary_dists.append(pre_downlink_days)
+    min_downlink_days: float | None = float(min(boundary_dists)) if boundary_dists else None
 
     ramp_slope_ppm_per_day: float | None = None
     ramp_to_depth_ratio: float | None = None
@@ -825,8 +890,19 @@ def check_gap_and_ramp(
         ):
             sub_statuses.append("FAIL")
             reasons.append(
-                f"post-downlink thermal ramp ({min_downlink_days:.2f} d from downlink gap, "
+                f"post-downlink/edge thermal ramp ({min_downlink_days:.2f} d from orbit/downlink boundary, "
                 f"ramp/depth={ramp_to_depth_ratio:.2f})"
+            )
+        elif (
+            edge_to_downlink_days is not None
+            and edge_to_downlink_days < 0.25
+            and ramp_to_depth_ratio is not None
+            and ramp_to_depth_ratio >= cfg.post_downlink_ramp_to_depth_warn
+        ):
+            sub_statuses.append("FAIL")
+            reasons.append(
+                f"dip terminates {edge_to_downlink_days:.2f} d (< 0.25 d) from downlink gap "
+                f"on elevated thermal ramp (ramp/depth={ramp_to_depth_ratio:.2f})"
             )
         elif max_gap_days >= cfg.min_gap_days and max_gap_frac >= cfg.max_intransit_gap_frac_warn:
             sub_statuses.append("FAIL")
@@ -1084,6 +1160,310 @@ def check_red_noise_snr(
             "local_snr_white": local_snr_white,
             "beta_red": float(beta_red),
             "min_vetting_snr_red": float(cfg.min_vetting_snr_red),
+        },
+        explanation=explanation,
+    )
+
+
+def _pipeline_family(author: str | None) -> str:
+    """Group TESS reductions into independent pipeline families (SPOC/TESS-SPOC share PDC-MAP)."""
+    up = str(author or "").strip().upper()
+    if up in ("SPOC", "TESS-SPOC"):
+        return "SPOC"
+    if up in ("QLP",):
+        return "QLP"
+    if up in ("TGLC",):
+        return "TGLC"
+    return up or "ALT"
+
+
+def check_cross_pipeline_consistency(
+    t0_btjd: float,
+    duration_hours: float,
+    primary_depth_ppm: float,
+    primary_depth_err_ppm: float | None = None,
+    primary_author: str = "SPOC",
+    secondary_time_btjd: Sequence[float] | np.ndarray | None = None,
+    secondary_flux: Sequence[float] | np.ndarray | None = None,
+    secondary_flux_err: Sequence[float] | np.ndarray | None = None,
+    secondary_quality: Sequence[int] | np.ndarray | None = None,
+    secondary_author: str | None = None,
+    tess_client: object | None = None,
+    tic_id: int | None = None,
+    sector: int = 0,
+    crowdsap: float | None = None,
+    max_depth_sigma: float = 3.0,
+    min_expected_snr_for_null_fail: float = 4.0,
+) -> CheckResult:
+    """Verify dip consistency in a second independent TESS pipeline reduction (SPOC vs QLP vs TGLC).
+
+    Flags pipeline-only artifacts as `FAIL` when the second independent pipeline has
+    clean coverage with sufficient sensitivity (`expected_snr >= 4.0`) yet observes
+    `< 2.0 sigma` dip and disagrees with `primary_depth_ppm` by `>= 3.0 sigma` (or
+    measures a non-positive depth at `>= 4.0 sigma` tension). When both pipelines
+    independently detect the dip (`sec_snr >= 3.0`), depth-ratio tension from
+    unmodeled `CROWDSAP`/aperture differences is reported as `WARN` rather than
+    falsely killing crowded real planets.
+    """
+    sec_t_raw = secondary_time_btjd
+    sec_f_raw = secondary_flux
+    sec_fe_raw = secondary_flux_err
+    sec_q_raw = secondary_quality
+    sec_auth = secondary_author
+    prim_family = _pipeline_family(primary_author)
+
+    if (
+        (sec_t_raw is None or sec_f_raw is None)
+        and tess_client is not None
+        and tic_id is not None
+        and sector > 0
+    ):
+        # Prefer genuinely independent pipeline families first (SPOC/TESS-SPOC vs QLP/TGLC).
+        indep_authors = tuple(
+            a
+            for a in ("SPOC", "TESS-SPOC", "QLP", "TGLC")
+            if _pipeline_family(a) != prim_family
+        )
+        same_family_alt = tuple(
+            a
+            for a in ("SPOC", "TESS-SPOC", "QLP", "TGLC")
+            if _pipeline_family(a) == prim_family and a.upper() != str(primary_author).upper()
+        )
+        try:
+            fetched = tess_client.fetch_lightcurves(  # type: ignore[attr-defined]
+                tic_id=int(tic_id),
+                authors=indep_authors,
+                sectors=[int(sector)],
+            )
+            if not fetched and same_family_alt:
+                fetched = tess_client.fetch_lightcurves(  # type: ignore[attr-defined]
+                    tic_id=int(tic_id),
+                    authors=same_family_alt,
+                    sectors=[int(sector)],
+                )
+            if fetched:
+                lc2 = fetched[0]
+                sec_t_raw = lc2.time_btjd
+                sec_f_raw = lc2.flux
+                sec_fe_raw = lc2.flux_err
+                sec_q_raw = lc2.quality
+                sec_auth = lc2.author
+                if crowdsap is None and getattr(lc2, "crowdsap", None) is not None:
+                    crowdsap = float(lc2.crowdsap)
+        except Exception as exc:  # pylint: disable=broad-except
+            return CheckResult(
+                name="cross_pipeline_consistency",
+                status="WARN",
+                score=0.6,
+                metrics={
+                    "primary_author": str(primary_author),
+                    "secondary_available": False,
+                    "fetch_error": str(exc),
+                },
+                explanation=f"Cross-pipeline TESS fetch failed ({exc}); treating as WARN.",
+            )
+
+    if sec_t_raw is None or sec_f_raw is None:
+        return CheckResult(
+            name="cross_pipeline_consistency",
+            status="WARN",
+            score=0.6,
+            metrics={
+                "primary_author": str(primary_author),
+                "secondary_author": sec_auth,
+                "secondary_available": False,
+            },
+            explanation="No independent second TESS pipeline light curve available.",
+        )
+
+    t2 = np.asarray(sec_t_raw, dtype=float)
+    f2 = np.asarray(sec_f_raw, dtype=float)
+    bad_mask = FLAG_TPF_PHOTOMETRY_BAD_MASK | FLAG_QLP_LOW_PRECISION
+    good = np.isfinite(t2) & np.isfinite(f2) & (f2 > 0.0)
+    if sec_q_raw is not None and len(sec_q_raw) == t2.size:
+        q2 = np.asarray(sec_q_raw, dtype=np.int64)
+        good &= (q2 & bad_mask) == 0
+
+    t2 = t2[good]
+    f2 = f2[good]
+    if t2.size < 15:
+        return CheckResult(
+            name="cross_pipeline_consistency",
+            status="WARN",
+            score=0.6,
+            metrics={
+                "primary_author": str(primary_author),
+                "secondary_author": sec_auth or "ALT",
+                "secondary_available": False,
+                "n_secondary_cadences": int(t2.size),
+            },
+            explanation="Second TESS pipeline lacks clean cadences around transit.",
+        )
+
+    order = np.argsort(t2)
+    t2, f2 = t2[order], f2[order]
+    dur_days = max(float(duration_hours) / 24.0, 0.5 / 24.0)
+    half_d = 0.5 * dur_days
+    in_m = np.abs(t2 - float(t0_btjd)) <= 0.45 * dur_days
+    if int(np.sum(in_m)) < 3:
+        in_m = np.abs(t2 - float(t0_btjd)) <= half_d
+
+    oot_w = max(2.5 * dur_days, 1.5)
+    lw_m = (t2 >= float(t0_btjd) - oot_w) & (t2 <= float(t0_btjd) - 0.65 * dur_days)
+    rw_m = (t2 >= float(t0_btjd) + 0.65 * dur_days) & (t2 <= float(t0_btjd) + oot_w)
+    oot_m = lw_m | rw_m
+    if int(np.sum(oot_m)) < 10:
+        lw_m = t2 <= float(t0_btjd) - 0.65 * dur_days
+        rw_m = t2 >= float(t0_btjd) + 0.65 * dur_days
+        oot_m = lw_m | rw_m
+
+    n_in = int(np.sum(in_m))
+    n_oot = int(np.sum(oot_m))
+    if n_in < 3 or n_oot < 10:
+        return CheckResult(
+            name="cross_pipeline_consistency",
+            status="WARN",
+            score=0.6,
+            metrics={
+                "primary_author": str(primary_author),
+                "secondary_author": sec_auth or "ALT",
+                "secondary_available": False,
+                "n_in_cadences": n_in,
+                "n_oot_cadences": n_oot,
+            },
+            explanation=(
+                f"Second pipeline ({sec_auth or 'ALT'}) has insufficient clean transit coverage "
+                f"(n_in={n_in}, n_oot={n_oot})."
+            ),
+        )
+
+    if int(np.sum(lw_m)) >= 3 and int(np.sum(rw_m)) >= 3:
+        tl, tr = float(np.median(t2[lw_m])), float(np.median(t2[rw_m]))
+        fl, fr = float(np.median(f2[lw_m])), float(np.median(f2[rw_m]))
+        slope = (fr - fl) / max(tr - tl, 1e-6)
+        base_in = fl + slope * (t2[in_m] - tl)
+        base_oot = fl + slope * (t2[oot_m] - tl)
+    else:
+        med_oot = float(np.median(f2[oot_m]))
+        base_in = np.full(n_in, med_oot, dtype=float)
+        base_oot = np.full(n_oot, med_oot, dtype=float)
+
+    base_med = float(np.median(base_in))
+    if not np.isfinite(base_med) or base_med <= 0.0:
+        return CheckResult(
+            name="cross_pipeline_consistency",
+            status="WARN",
+            score=0.6,
+            metrics={"secondary_available": False},
+            explanation="Non-positive baseline flux in second TESS pipeline.",
+        )
+
+    sec_depth_ppm = float(np.mean(base_in - f2[in_m]) / base_med * 1e6)
+    oot_resid_ppm = (f2[oot_m] - base_oot) / base_med * 1e6
+    sig_oot_ppm = _robust_mad(oot_resid_ppm)
+    if not np.isfinite(sig_oot_ppm) or sig_oot_ppm <= 0.0:
+        sig_oot_ppm = float(np.std(oot_resid_ppm, ddof=1))
+    sec_err_emp = float(sig_oot_ppm * math.sqrt(1.0 / n_in + 1.0 / n_oot))
+    if sec_fe_raw is not None and len(sec_fe_raw) == len(sec_t_raw):
+        fe_good = np.asarray(sec_fe_raw, dtype=float)[good][order]
+        fe_in = fe_good[in_m]
+        fin_fe = fe_in[np.isfinite(fe_in) & (fe_in > 0.0)]
+        if fin_fe.size == n_in:
+            fe_mean_ppm = float(np.sqrt(np.sum((fin_fe / base_med * 1e6) ** 2)) / n_in)
+            sec_err_ppm = max(sec_err_emp, fe_mean_ppm, 1.0)
+        else:
+            sec_err_ppm = max(sec_err_emp, 1.0)
+    else:
+        sec_err_ppm = max(sec_err_emp, 1.0)
+
+    sec_label = str(sec_auth or "ALT")
+    sec_family = _pipeline_family(sec_label)
+    apply_crowdsap = crowdsap is not None and 0.0 < float(crowdsap) <= 1.0
+    prim_depth_cmp = float(primary_depth_ppm)
+    sec_depth_cmp = float(sec_depth_ppm)
+    sec_err_cmp = float(sec_err_ppm)
+    if apply_crowdsap and prim_family != sec_family:
+        assert crowdsap is not None
+        cs = float(crowdsap)
+        # QLP SAP/KSPSAP is not crowding-corrected, whereas SPOC/TESS-SPOC PDCSAP and TGLC are.
+        if sec_family == "QLP" and prim_family in ("SPOC", "TGLC"):
+            sec_depth_cmp = sec_depth_ppm / cs
+            sec_err_cmp = sec_err_ppm / cs
+        elif prim_family == "QLP" and sec_family in ("SPOC", "TGLC"):
+            prim_depth_cmp = float(primary_depth_ppm) / cs
+
+    prim_err_ppm = (
+        float(primary_depth_err_ppm)
+        if (primary_depth_err_ppm is not None and np.isfinite(primary_depth_err_ppm) and primary_depth_err_ppm > 0.0)
+        else max(0.10 * abs(prim_depth_cmp), sec_err_cmp * 0.5, 1.0)
+    )
+    sec_snr = float(sec_depth_ppm / sec_err_ppm)
+    expected_snr = float(prim_depth_cmp / sec_err_cmp)
+    delta_sigma = float(abs(prim_depth_cmp - sec_depth_cmp) / math.hypot(prim_err_ppm, sec_err_cmp))
+
+    is_pipeline_only = bool(
+        expected_snr >= float(min_expected_snr_for_null_fail)
+        and sec_snr < 2.0
+        and delta_sigma >= float(max_depth_sigma)
+    )
+    # Only hard-FAIL a depth mismatch when the second pipeline fails to confirm the dip
+    # (sec_snr < 3.0) or measures a non-positive depth. When BOTH pipelines clearly detect
+    # the dip (sec_snr >= 3.0), crowding (CROWDSAP) or aperture differences legitimately
+    # scale relative depth and must route to WARN rather than falsely killing a real planet.
+    is_severe_mismatch = bool(
+        delta_sigma >= max(float(max_depth_sigma) + 1.0, 4.0)
+        and (
+            sec_depth_ppm <= 0.0
+            or (
+                sec_snr < 3.0
+                and max(prim_depth_cmp, sec_depth_cmp)
+                / max(min(prim_depth_cmp, sec_depth_cmp), 1.0)
+                >= 2.5
+            )
+        )
+    )
+
+    if is_pipeline_only or is_severe_mismatch:
+        status: CheckStatus = "FAIL"
+        score = 0.0
+        explanation = (
+            f"Pipeline-only artifact / severe cross-pipeline mismatch ({primary_author}={primary_depth_ppm:.0f} ppm "
+            f"vs {sec_label}={sec_depth_ppm:.0f}+/-{sec_err_ppm:.0f} ppm, sec_SNR={sec_snr:.1f}, "
+            f"expected_SNR={expected_snr:.1f}, tension={delta_sigma:.1f} sigma)."
+        )
+    elif delta_sigma >= float(max_depth_sigma):
+        status = "WARN"
+        score = 0.5
+        explanation = (
+            f"Dip detected in {sec_label} (sec_SNR={sec_snr:.1f}) with cross-pipeline depth tension "
+            f"({primary_author}={primary_depth_ppm:.0f} ppm vs {sec_label}={sec_depth_ppm:.0f}+/-{sec_err_ppm:.0f} ppm, "
+            f"tension={delta_sigma:.1f} sigma; check CROWDSAP/aperture dilution)."
+        )
+    else:
+        status = "PASS"
+        score = 1.0
+        explanation = (
+            f"Dip independently confirmed in {sec_label} ({sec_depth_ppm:.0f}+/-{sec_err_ppm:.0f} ppm, "
+            f"sec_SNR={sec_snr:.1f} vs {primary_author}={primary_depth_ppm:.0f} ppm, tension={delta_sigma:.1f} sigma)."
+        )
+
+    return CheckResult(
+        name="cross_pipeline_consistency",
+        status=status,
+        score=score,
+        metrics={
+            "primary_author": str(primary_author),
+            "secondary_author": sec_label,
+            "secondary_available": True,
+            "primary_depth_ppm": float(primary_depth_ppm),
+            "secondary_depth_ppm": float(sec_depth_ppm),
+            "secondary_depth_err_ppm": float(sec_err_ppm),
+            "secondary_snr": float(sec_snr),
+            "expected_secondary_snr": float(expected_snr),
+            "depth_delta_sigma": float(delta_sigma),
+            "crowdsap_applied": float(crowdsap) if apply_crowdsap else None,
+            "n_in_cadences": n_in,
+            "n_oot_cadences": n_oot,
         },
         explanation=explanation,
     )

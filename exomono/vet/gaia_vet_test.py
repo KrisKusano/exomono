@@ -402,6 +402,36 @@ class GaiaVetTest(absltest.TestCase):
         self.assertLessEqual(res.metrics["joint_delta_bic"], 10.0)
         self.assertLessEqual(res.metrics["joint_mass_mjup"], 13.0)
 
+    def test_m8_gaia_epoch_photometry_searches_period_uncertainty_band(self):
+        """Regression test for M8: searching +/-sigma_P recovers deep eclipse shifted off nominal period."""
+        t = np.linspace(1000.0, 2800.0, 80)
+        t0 = 1830.0
+        # True eclipses occur at P_true = 201.5 d (3.0 d away from nominal P = 200.0 d after 2 cycles!)
+        t[12] = t0 - 2.0 * 201.5
+        t[60] = t0 + 2.0 * 201.5
+        flux = np.full(80, 10000.0)
+        flux_err = np.full(80, 20.0)
+        flux[12] = 8200.0
+        flux[60] = 8200.0
+        phot = GaiaEpochPhotometry(
+            source_id=51,
+            t_jyear=(2017.5 + (t - 936.875) / 365.25).tolist(),
+            t_btjd=t.tolist(),
+            g_mag=np.full(80, 10.0).tolist(),
+            g_flux=flux.tolist(),
+            g_flux_err=flux_err.tolist(),
+        )
+        # Fixed nominal period 200.0 misses the shifted eclipses, whereas period_err_days=2.0 catches them!
+        res_fixed = gaia_vet.check_gaia_epoch_photometry(
+            epoch_phot=phot, t0_btjd=t0, duration_hours=10.0, depth_ppm=4500.0, period_days=200.0, period_err_days=0.0
+        )
+        self.assertNotEqual(res_fixed.status, "FAIL")
+        res_grid = gaia_vet.check_gaia_epoch_photometry(
+            epoch_phot=phot, t0_btjd=t0, duration_hours=10.0, depth_ppm=4500.0, period_days=200.0, period_err_days=2.0
+        )
+        self.assertEqual(res_grid.status, "FAIL")
+        self.assertGreater(res_grid.metrics["max_conjunction_snr"], 5.0)
+
 
 if __name__ == "__main__":
     absltest.main()

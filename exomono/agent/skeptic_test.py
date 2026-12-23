@@ -229,6 +229,181 @@ class SkepticTest(absltest.TestCase):
             v_gem = be_gem.evaluate(pkt, rubric, image_path=png_path)
         self.assertTrue(v_gem.citation_validation_passed, v_gem.validation_errors)
 
+    def test_missing_optional_telemetry_promotes_clean_candidate_and_rubric_mentions_rule(self):
+        rubric = load_skeptic_rubric()
+        self.assertIn("multi_aperture_sky_ring", rubric)
+        self.assertIn("comoving_field_centroid", rubric)
+        self.assertIn("Missing optional external telemetry", rubric)
+
+        # Clean transit with missing Gaia RVS, DataLink timeout, and SkyBoT timeout -> CANDIDATE.
+        checks = [
+            CheckResult(
+                name="difference_image_centroid",
+                status="PASS",
+                score=1.0,
+                metrics={"centroid_offset_sigma": 0.6},
+                explanation="On-target.",
+            ),
+            CheckResult(
+                name="multi_aperture_sky_ring",
+                status="PASS",
+                score=1.0,
+                metrics={"depth_1x1_ppm": 3000.0, "depth_3x3_ppm": 2900.0, "depth_5x5_ppm": 2850.0},
+                explanation="Stable.",
+            ),
+            CheckResult(
+                name="comoving_field_centroid",
+                status="PASS",
+                score=1.0,
+                metrics={"n_field_stars": 0, "target_shift_pix": 0.0005},
+                explanation="Clean.",
+            ),
+            CheckResult(
+                name="transit_fit_morphology",
+                status="PASS",
+                score=1.0,
+                metrics={"rp_rjup": 0.95, "v_shaped": False},
+                explanation="Planetary.",
+            ),
+            CheckResult(
+                name="gaia_blend_budget",
+                status="PASS",
+                score=1.0,
+                metrics={"n_capable_blends": 0, "dilution_factor": 1.001},
+                explanation="No blends.",
+            ),
+            CheckResult(
+                name="asteroid_crossing",
+                status="WARN",
+                score=0.5,
+                metrics={"n_aperture_matches": 0, "n_background_matches": 0, "query_error": "timeout"},
+                explanation="SkyBoT timed out.",
+            ),
+            CheckResult(
+                name="gaia_epoch_rv",
+                status="WARN",
+                score=0.5,
+                metrics={"n_epochs": 0},
+                explanation="No Gaia RVS epochs (faint star).",
+            ),
+            CheckResult(
+                name="fpp_indicative",
+                status="WARN",
+                score=0.7,
+                metrics={"fpp_p50": 0.032, "nfpp_p50": 0.0},
+                explanation="Indicative FPP < 0.06.",
+            ),
+        ]
+        pkt = build_skeptic_packet(
+            candidate_id="cand_missing_ext",
+            tic_id_for_blinding=324609409,
+            t0_btjd=2378.45,
+            duration_hours=10.6,
+            depth_ppm=7000.0,
+            snr_red=35.0,
+            check_results=checks,
+        )
+        verdict = run_skeptic_review(pkt, backend=DeterministicSkepticBackend())
+        self.assertTrue(verdict.citation_validation_passed, verdict.validation_errors)
+        self.assertEqual(verdict.disposition, "CANDIDATE_FOR_HUMAN_REVIEW")
+
+    def test_m5_marginal_centroid_threshold_grounded_and_unreliable_warn_centroid_ignored(self):
+        """Regression test for M5: 1.8 threshold is grounded & unreliable WARN centroid does not false-hold/reject."""
+        from exomono.agent.protocol import AgentVerdict, NumericCitation, default_vetting_thresholds, validate_and_gate_verdict
+
+        self.assertIn("marginal_centroid_offset_sigma", default_vetting_thresholds())
+        self.assertAlmostEqual(default_vetting_thresholds()["marginal_centroid_offset_sigma"], 1.8)
+
+        # Unreliable low-SNR difference_image_centroid (WARN, diff_image_snr=4.8 < 6.0, offset=3.4 sigma)
+        # must NOT trigger hard REJECT or HOLD_NEED_DATA on an otherwise clean candidate.
+        checks = [
+            CheckResult(
+                name="difference_image_centroid",
+                status="WARN",
+                score=0.5,
+                metrics={"centroid_offset_sigma": 3.4, "diff_image_snr": 4.8},
+                explanation="Low-SNR difference image; centroid offset unreliable.",
+            ),
+            CheckResult(
+                name="transit_fit_morphology",
+                status="PASS",
+                score=1.0,
+                metrics={"rp_rjup": 0.9, "v_shaped": False},
+                explanation="Planetary.",
+            ),
+            CheckResult(
+                name="gaia_blend_budget",
+                status="PASS",
+                score=1.0,
+                metrics={"n_capable_blends": 1, "dilution_factor": 1.02},
+                explanation="One nearby blend.",
+            ),
+            CheckResult(
+                name="fpp_indicative",
+                status="WARN",
+                score=0.7,
+                metrics={"fpp_p50": 0.015, "nfpp_p50": 0.0},
+                explanation="Indicative FPP.",
+            ),
+        ]
+        pkt = build_skeptic_packet(
+            candidate_id="cand_unreliable_cent",
+            tic_id_for_blinding=307958020,
+            t0_btjd=1900.0,
+            duration_hours=10.0,
+            depth_ppm=800.0,
+            snr_red=18.0,
+            check_results=checks,
+        )
+        verdict = run_skeptic_review(pkt, backend=DeterministicSkepticBackend())
+        self.assertTrue(verdict.citation_validation_passed, verdict.validation_errors)
+        self.assertEqual(verdict.disposition, "CANDIDATE_FOR_HUMAN_REVIEW")
+
+        # Also verify citing thresholds.marginal_centroid_offset_sigma = 1.8 passes validate_and_gate_verdict.
+        v_18 = AgentVerdict(
+            candidate_id="cand_unreliable_cent",
+            reviewer_role="skeptic",
+            disposition="HOLD_NEED_DATA",
+            summary="Marginal centroid threshold is 1.8 sigma; fpp_indicative noted.",
+            key_risks=["Centroid offset 3.4 exceeds 1.8 threshold; fpp_indicative WARN."],
+            citations=[
+                NumericCitation(
+                    field_id="metrics.difference_image_centroid.centroid_offset_sigma",
+                    cited_value=3.4,
+                ),
+                NumericCitation(
+                    field_id="thresholds.marginal_centroid_offset_sigma",
+                    cited_value=1.8,
+                ),
+            ],
+        )
+        gated = validate_and_gate_verdict(pkt, v_18)
+        self.assertTrue(gated.citation_validation_passed, gated.validation_errors)
+
+        # Reliable marginal centroid (diff_image_snr=15, offset=2.1 sigma > 1.8) -> HOLD_NEED_DATA with valid citations!
+        checks_marg = [
+            CheckResult(
+                name="difference_image_centroid",
+                status="PASS",
+                score=0.8,
+                metrics={"centroid_offset_sigma": 2.1, "diff_image_snr": 15.0},
+                explanation="Marginal centroid offset.",
+            ),
+            *checks[1:],
+        ]
+        pkt_marg = build_skeptic_packet(
+            candidate_id="cand_marg_cent",
+            tic_id_for_blinding=307958021,
+            t0_btjd=1900.0,
+            duration_hours=10.0,
+            depth_ppm=800.0,
+            snr_red=18.0,
+            check_results=checks_marg,
+        )
+        v_marg = run_skeptic_review(pkt_marg, backend=DeterministicSkepticBackend())
+        self.assertTrue(v_marg.citation_validation_passed, v_marg.validation_errors)
+        self.assertEqual(v_marg.disposition, "HOLD_NEED_DATA")
+
 
 if __name__ == "__main__":
     absltest.main()

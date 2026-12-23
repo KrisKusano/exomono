@@ -266,6 +266,29 @@ class TessDataTest(absltest.TestCase):
         self.assertEqual(p.read_bytes(), b"FAKE_FITS_TPF_BYTES")
         self.assertEqual(requested_uris, ["mast:TESS/product/tess-s0040-s_tp.fits"])
 
+    def test_m7_crowdsap_fits_extraction_and_dataframe_roundtrip(self):
+        """Regression test for M7: CROWDSAP extracted from FITS header and round-tripped via Parquet/DataFrame."""
+        import io
+        from astropy.io import fits
+
+        col_t = fits.Column(name="TIME", format="D", array=np.array([1830.0, 1830.1, 1830.2]))
+        col_f = fits.Column(name="PDCSAP_FLUX", format="E", array=np.array([1000.0, 999.0, 1001.0]))
+        col_e = fits.Column(name="PDCSAP_FLUX_ERR", format="E", array=np.array([1.0, 1.0, 1.0]))
+        col_q = fits.Column(name="QUALITY", format="J", array=np.array([0, 0, 0]))
+        tbl = fits.BinTableHDU.from_columns([col_t, col_f, col_e, col_q])
+        tbl.header["CROWDSAP"] = 0.642
+        hdul = fits.HDUList([fits.PrimaryHDU(), tbl])
+        buf = io.BytesIO()
+        hdul.writeto(buf)
+
+        lc = tess._fits_bytes_to_lc_data(buf.getvalue(), tic_id=12345, sector=14, author="SPOC", cadence_sec=120.0)
+        self.assertIsNotNone(lc)
+        self.assertAlmostEqual(lc.crowdsap, 0.642, places=3)
+
+        df = lc.to_dataframe()
+        lc2 = tess._dataframe_to_lc_data(df, tic_id=12345, sector=14, author="SPOC", cadence_sec=120.0)
+        self.assertAlmostEqual(lc2.crowdsap, 0.642, places=3)
+
 
 if __name__ == "__main__":
     absltest.main()

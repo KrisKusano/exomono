@@ -1017,6 +1017,11 @@ def check_secondary_eclipse(
         right_wing = (t >= t_sec + 0.65 * dur_sec) & (t <= t_sec + 2.5 * dur_sec)
         if int(np.sum(in_sec)) < 3 or int(np.sum(left_wing)) < 4 or int(np.sum(right_wing)) < 4:
             continue
+        # Reject secondary-eclipse windows straddling a downlink/orbit gap (>= 0.25 d)
+        # where linear interpolation across the gap fabricates a false dip.
+        win_t = t[(t >= t_sec - 2.5 * dur_sec) & (t <= t_sec + 2.5 * dur_sec)]
+        if win_t.size >= 2 and float(np.max(np.diff(win_t))) >= 0.25:
+            continue
         n_tested += 1
         t_l = float(np.median(t[left_wing]))
         t_r = float(np.median(t[right_wing]))
@@ -1041,7 +1046,9 @@ def check_secondary_eclipse(
             1.0 / math.sqrt(float(np.sum(weights))),
             oot_mad / math.sqrt(float(n_in)),
         )
-        depth_err = max(white_err * beta_red, 0.35 * wing_step)
+        # Scale red-noise factor when testing wider eccentric secondary durations (dur_sec > dur_prim).
+        dur_red_scale = math.sqrt(max(1.0, dur_sec / max(dur_prim_days, 1e-4)))
+        depth_err = max(white_err * beta_red * dur_red_scale, 0.35 * wing_step)
         snr = depth_frac / max(depth_err, 1e-9)
         if snr > max_snr:
             max_snr = float(snr)
@@ -1049,12 +1056,25 @@ def check_secondary_eclipse(
             best_btjd = float(t_sec)
 
     if max_snr >= fail_snr:
-        # In an unconstrained single-transit sector scan (many tested epochs), a shallow
-        # secondary dip (< 3000 ppm) paired with a shallow primary (< 3000 ppm) is frequently
-        # an inner transiting planet in a multi-planet system (e.g. HIP 9618 b/c) rather than
-        # a stellar secondary eclipse. Downgrade to WARN so the candidate is not falsely killed.
-        if n_tested >= 15 and primary_depth_ppm < 3000.0 and best_depth_ppm < 3000.0:
+        # 1) A true secondary eclipse cannot be substantially deeper than the primary transit
+        #    (e.g., an unrelated deeper dip or another planet transit in the same sector).
+        # 2) In an unconstrained single-transit sector scan (many tested epochs), a shallow
+        #    secondary dip (< 3000 ppm) paired with a shallow primary (< 3000 ppm) is frequently
+        #    an inner transiting planet in a multi-planet system (e.g. HIP 9618 b/c).
+        if (
+            primary_depth_ppm > 0.0
+            and best_depth_ppm > 1.25 * primary_depth_ppm
+            and n_tested >= 10
+        ):
             status: CheckStatus = "WARN"
+            score = 0.45
+            explanation = (
+                f"Additional deeper dip detected at BTJD {best_btjd:.3f} "
+                f"(depth={best_depth_ppm:.0f} ppm > 1.25x primary {primary_depth_ppm:.0f} ppm, "
+                f"SNR={max_snr:.1f}): downgraded to WARN (multi-event / unrelated dip rather than secondary eclipse)."
+            )
+        elif n_tested >= 15 and primary_depth_ppm < 3000.0 and best_depth_ppm < 3000.0:
+            status = "WARN"
             score = 0.45
             explanation = (
                 f"Additional shallow dip detected at BTJD {best_btjd:.3f} "

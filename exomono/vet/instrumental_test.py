@@ -212,14 +212,29 @@ class InstrumentalVetTest(absltest.TestCase):
         self.assertEqual(res_pt.status, "FAIL")
         self.assertGreater(res_pt.metrics["pointing_zscore"], 5.0)
 
-        # Orbit-edge proximity produces WARN.
+        # Orbit-edge proximity WITH full ingress/egress coverage produces WARN.
         res_edge = instrumental.check_quality_and_pointing(
             time_btjd=t, t0_btjd=1816.3, duration_hours=6.0
         )
         self.assertEqual(res_edge.status, "WARN")
         self.assertLess(res_edge.metrics["min_orbit_edge_days"], 0.5)
 
-    def test_coarse_point_fails_while_straylight_warns(self):
+        # Extreme orbit-edge dip truncated by boundary (< 0.0 d) produces hard FAIL.
+        res_trunc = instrumental.check_quality_and_pointing(
+            time_btjd=t, t0_btjd=1816.05, duration_hours=6.0
+        )
+        self.assertEqual(res_trunc.status, "FAIL")
+        self.assertLess(res_trunc.metrics["min_orbit_edge_days"], 0.0)
+
+        # Extreme orbit-edge dip (< 0.25 d) missing ingress coverage produces hard FAIL.
+        t_partial = t[~((t >= 1816.17) & (t <= 1816.25))]
+        res_edge_gap = instrumental.check_quality_and_pointing(
+            time_btjd=t_partial, t0_btjd=1816.30, duration_hours=6.0
+        )
+        self.assertEqual(res_edge_gap.status, "FAIL")
+        self.assertLess(res_edge_gap.metrics["min_orbit_edge_days"], 0.25)
+
+    def test_coarse_point_and_continuous_straylight_fail_while_partial_straylight_warns(self):
         t = np.arange(1816.0, 1843.0, 30.0 / 1440.0)
         in_tr = np.abs(t - 1830.0) <= 0.25
 
@@ -230,13 +245,32 @@ class InstrumentalVetTest(absltest.TestCase):
         )
         self.assertEqual(res_coarse.status, "FAIL")
 
-        q_stray = np.zeros(t.size, dtype=np.int64)
-        q_stray[in_tr] = constants.FLAG_STRAYLIGHT
-        res_stray = instrumental.check_quality_and_pointing(
-            time_btjd=t, t0_btjd=1830.0, duration_hours=12.0, quality=q_stray
+        # Continuous straylight (>= 90% in-transit) is now a hard FAIL (Campaign 3 Phase 0).
+        q_stray_full = np.zeros(t.size, dtype=np.int64)
+        q_stray_full[in_tr] = constants.FLAG_STRAYLIGHT
+        res_stray_full = instrumental.check_quality_and_pointing(
+            time_btjd=t, t0_btjd=1830.0, duration_hours=12.0, quality=q_stray_full
         )
-        self.assertEqual(res_stray.status, "WARN")
-        self.assertGreaterEqual(res_stray.metrics["straylight_frac"], 0.9)
+        self.assertEqual(res_stray_full.status, "FAIL")
+        self.assertGreaterEqual(res_stray_full.metrics["straylight_frac"], 0.9)
+
+        # Partial straylight (50%-89% in-transit) remains WARN.
+        in_idx = np.flatnonzero(in_tr)
+        q_stray_part = np.zeros(t.size, dtype=np.int64)
+        q_stray_part[in_idx[: int(0.65 * in_idx.size)]] = constants.FLAG_STRAYLIGHT
+        res_stray_part = instrumental.check_quality_and_pointing(
+            time_btjd=t, t0_btjd=1830.0, duration_hours=12.0, quality=q_stray_part
+        )
+        self.assertEqual(res_stray_part.status, "WARN")
+
+        # Continuous QLP Bit 30 (LowPrecision / straylight >= 75%) produces hard FAIL.
+        q_qlp = np.zeros(t.size, dtype=np.int64)
+        q_qlp[in_idx[: int(0.85 * in_idx.size)]] = constants.FLAG_QLP_LOW_PRECISION
+        res_qlp = instrumental.check_quality_and_pointing(
+            time_btjd=t, t0_btjd=1830.0, duration_hours=12.0, quality=q_qlp
+        )
+        self.assertEqual(res_qlp.status, "FAIL")
+        self.assertGreaterEqual(res_qlp.metrics["qlp_low_precision_frac"], 0.75)
 
     def test_saturated_star_guard_and_multi_aperture_depth(self):
         # T = 7.2 is saturated per TESS Instrument Handbook (onset ~7.5).
@@ -399,6 +433,149 @@ class InstrumentalVetTest(absltest.TestCase):
         )
         self.assertEqual(res_weak.status, "FAIL")
         self.assertLess(res_weak.metrics["effective_snr_red"], 6.5)
+
+    def test_cross_pipeline_consistency_pass_and_pipeline_only_fail(self):
+        rng = np.random.default_rng(606)
+        t = np.arange(1900.0, 1927.0, 10.0 / 1440.0)
+        in_tr = np.abs(t - 1913.0) <= 0.5 * (8.0 / 24.0)
+
+        # Case 1: Independent QLP pipeline confirms the 3000 ppm dip -> PASS.
+        f_confirm = 1.0 + rng.normal(0.0, 300e-6, size=t.size)
+        f_confirm[in_tr] -= 2950e-6
+        res_pass = instrumental.check_cross_pipeline_consistency(
+            t0_btjd=1913.0,
+            duration_hours=8.0,
+            primary_depth_ppm=3000.0,
+            primary_depth_err_ppm=150.0,
+            primary_author="SPOC",
+            secondary_time_btjd=t,
+            secondary_flux=f_confirm,
+            secondary_author="QLP",
+        )
+        self.assertEqual(res_pass.status, "PASS")
+        self.assertGreater(res_pass.metrics["secondary_snr"], 10.0)
+        self.assertLess(res_pass.metrics["depth_delta_sigma"], 2.0)
+
+        # Case 2: Clean flat second pipeline with zero dip -> pipeline-only artifact FAIL.
+        f_flat = 1.0 + rng.normal(0.0, 300e-6, size=t.size)
+        res_fail = instrumental.check_cross_pipeline_consistency(
+            t0_btjd=1913.0,
+            duration_hours=8.0,
+            primary_depth_ppm=3000.0,
+            primary_depth_err_ppm=150.0,
+            primary_author="QLP",
+            secondary_time_btjd=t,
+            secondary_flux=f_flat,
+            secondary_author="SPOC",
+        )
+        self.assertEqual(res_fail.status, "FAIL")
+        self.assertLess(res_fail.metrics["secondary_snr"], 2.0)
+        self.assertGreaterEqual(res_fail.metrics["expected_secondary_snr"], 4.0)
+
+        # Case 3: Missing second pipeline -> graceful WARN.
+        res_na = instrumental.check_cross_pipeline_consistency(
+            t0_btjd=1913.0,
+            duration_hours=8.0,
+            primary_depth_ppm=3000.0,
+            primary_author="SPOC",
+        )
+        self.assertEqual(res_na.status, "WARN")
+        self.assertFalse(res_na.metrics["secondary_available"])
+
+        # Case 4: Crowded real planet (CROWDSAP=0.35: SPOC=10000 ppm vs QLP=3500 ppm at high SNR)
+        # must WARN (not falsely hard-FAIL) without crowdsap, and PASS when crowdsap is provided.
+        f_crowd_qlp = 1.0 + rng.normal(0.0, 200e-6, size=t.size)
+        f_crowd_qlp[in_tr] -= 3500e-6
+        res_crowd_warn = instrumental.check_cross_pipeline_consistency(
+            t0_btjd=1913.0,
+            duration_hours=8.0,
+            primary_depth_ppm=10000.0,
+            primary_author="SPOC",
+            secondary_time_btjd=t,
+            secondary_flux=f_crowd_qlp,
+            secondary_author="QLP",
+        )
+        self.assertEqual(res_crowd_warn.status, "WARN")
+        self.assertGreater(res_crowd_warn.metrics["secondary_snr"], 20.0)
+
+        res_crowd_pass = instrumental.check_cross_pipeline_consistency(
+            t0_btjd=1913.0,
+            duration_hours=8.0,
+            primary_depth_ppm=10000.0,
+            primary_author="SPOC",
+            secondary_time_btjd=t,
+            secondary_flux=f_crowd_qlp,
+            secondary_author="QLP",
+            crowdsap=0.35,
+        )
+        self.assertEqual(res_crowd_pass.status, "PASS")
+        self.assertAlmostEqual(res_crowd_pass.metrics["crowdsap_applied"], 0.35)
+
+        # Case 5: Independent pipeline family preference (SPOC queries QLP/TGLC ahead of TESS-SPOC).
+        requested_authors: list[tuple[str, ...]] = []
+
+        class _FakeTessClient:
+            def fetch_lightcurves(self, tic_id, authors, sectors):
+                del tic_id, sectors
+                requested_authors.append(tuple(authors))
+                return []
+
+        instrumental.check_cross_pipeline_consistency(
+            t0_btjd=1913.0,
+            duration_hours=8.0,
+            primary_depth_ppm=3000.0,
+            primary_author="SPOC",
+            tess_client=_FakeTessClient(),
+            tic_id=12345,
+            sector=1,
+        )
+        self.assertEqual(requested_authors[0], ("QLP", "TGLC"))
+        self.assertEqual(requested_authors[1], ("TESS-SPOC",))
+
+    def test_c6a_c6b_nan_orbit_edge_and_em2_perigee_downlink_gap_ramp(self):
+        """Regression tests for C6a (NaN/bad-quality trailing cadences) and C6b (0.218 d EM2 downlink gap)."""
+        # C6a (models TIC 331507855 S17): trailing 2.2 d of NaN flux + severe quality must NOT mask real orbit end.
+        t = np.arange(1765.0, 1789.7, 1.0 / 48.0)
+        f = np.ones_like(t)
+        q = np.zeros(t.size, dtype=np.int64)
+        bad_tail = t > 1787.45
+        f[bad_tail] = np.nan
+        q[bad_tail] = constants.FLAG_SEVERE_MASK
+        res_q = instrumental.check_quality_and_pointing(
+            time_btjd=t, t0_btjd=1786.83, duration_hours=8.5, quality=q, flux=f
+        )
+        # True distance from egress (1787.01) to last valid cadence (1787.45) is ~0.44 d < 0.5 d -> WARN.
+        self.assertLess(res_q.metrics["min_orbit_edge_days"], 0.5)
+        self.assertIn(res_q.status, ("WARN", "FAIL"))
+
+        # C6b (models TIC 5849443 S62/S63): 0.218 d EM2 perigee downlink gap starting 0.08 d after egress
+        # with a steep pre-gap ramp (r/d >= 0.15) MUST hard-FAIL even with full ingress/egress coverage.
+        t_left = np.arange(2995.0, 3007.54, 1.0 / 48.0)
+        t_right = np.arange(3007.76, 3020.0, 1.0 / 48.0)  # 0.22 d perigee gap
+        t_em2 = np.concatenate([t_left, t_right])
+        f_em2 = np.ones_like(t_em2)
+        # Downward ramp approaching the gap: -350 ppm/d over a 1500 ppm dip -> r/d ~ 0.20 >= 0.15
+        ramp_mask = (t_em2 >= 3005.0) & (t_em2 <= 3007.54)
+        f_em2[ramp_mask] = 1.0 - 400e-6 * (t_em2[ramp_mask] - 3005.0)
+        res_em2_fail = instrumental.check_gap_and_ramp(
+            time_btjd=t_em2,
+            t0_btjd=3007.03,
+            duration_hours=20.6,
+            depth_ppm=1500.0,
+            raw_flux=f_em2,
+        )
+        self.assertEqual(res_em2_fail.status, "FAIL")
+        self.assertLess(res_em2_fail.metrics["min_downlink_days"], 0.25)
+
+        # Flat real transit at the exact same distance from a 0.22 d gap must still PASS (no false kills!).
+        res_em2_flat = instrumental.check_gap_and_ramp(
+            time_btjd=t_em2,
+            t0_btjd=3007.03,
+            duration_hours=20.6,
+            depth_ppm=1500.0,
+            raw_flux=np.ones_like(t_em2),
+        )
+        self.assertEqual(res_em2_flat.status, "PASS")
 
 
 if __name__ == "__main__":

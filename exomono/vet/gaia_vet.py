@@ -510,6 +510,7 @@ def check_gaia_epoch_photometry(
     depth_ppm: float,
     period_posterior: PeriodPosteriorResult | None = None,
     period_days: float | None = None,
+    period_err_days: float | None = None,
     n_period_draws: int = 80,
     seed: int = 42,
 ) -> CheckResult:
@@ -551,7 +552,28 @@ def check_gaia_epoch_photometry(
     rel_f = f / med_f
     rel_e = fe / med_f
     dur_days = max(duration_hours / 24.0, 1.0 / 24.0)
-    periods = _sample_periods(period_posterior, period_days, n_draws=n_period_draws, seed=seed)
+    if (
+        period_posterior is None
+        and period_days is not None
+        and period_days > 0.0
+        and period_err_days is not None
+        and period_err_days > 0.0
+    ):
+        # Search densely over +/- 2*sigma_P (always including exact period_days) so
+        # multi-cycle phase drift over Gaia's 5.5-year baseline does not miss transits.
+        p0 = float(period_days)
+        sig_p = float(period_err_days)
+        p_lo = max(1.0, p0 - 2.0 * sig_p)
+        p_hi = p0 + 2.0 * sig_p
+        max_dt = max(float(np.max(np.abs(t - t0_btjd))), p0)
+        n_cycles = max(1.0, max_dt / p0)
+        step_p = max(0.25 * dur_days / n_cycles, (p_hi - p_lo) / 240.0)
+        n_pts = min(251, max(9, int(math.ceil((p_hi - p_lo) / max(step_p, 1e-6))) + 1))
+        if n_pts % 2 == 0:
+            n_pts += 1
+        periods = np.linspace(p_lo, p_hi, n_pts, dtype=float)
+    else:
+        periods = _sample_periods(period_posterior, period_days, n_draws=n_period_draws, seed=seed)
 
     max_snr = 0.0
     best_n_in = 0

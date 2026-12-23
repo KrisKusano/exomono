@@ -470,6 +470,40 @@ class PhysicsVetTest(absltest.TestCase):
         self.assertEqual(res_multi.status, "FAIL")
         self.assertGreaterEqual(res_multi.metrics["n_consistent_sectors"], 2)
 
+    def test_m5_secondary_eclipse_skips_gap_straddling_and_downgrades_deeper_glitch(self):
+        """Regression test for M5: skip gap-straddling windows & downgrade deeper residual glitches to WARN."""
+        rng = np.random.default_rng(808)
+        t = np.arange(1800.0, 1827.0, 1.0 / 48.0)
+        # Carve a 0.5-day downlink gap at t = 1813.0..1813.5 and put a dip right on the gap edge
+        keep = ~((t > 1813.0) & (t < 1813.5))
+        t_gap = t[keep]
+        f_gap = 1.0 + rng.normal(0.0, 1.5e-4, size=t_gap.size)
+        # Primary transit (1200 ppm) at t = 1805.0, plus an unphysical deeper glitch (3000 ppm > 1.25 * 1200) at t = 1821.0
+        f_gap[np.abs(t_gap - 1805.0) <= 0.15] -= 1200e-6
+        f_gap[np.abs(t_gap - 1821.0) <= 0.15] -= 3000e-6
+        post, _ = physics.compute_period_posterior(
+            t14_hours=7.2,
+            t14_err_hours=0.5,
+            depth_ppm=1200.0,
+            k=0.035,
+            b_est=0.2,
+            rho_star_cgs=RHO_SUN_CGS,
+            rho_star_err_cgs=0.1 * RHO_SUN_CGS,
+            observed_times_btjd=t_gap,
+            t0_btjd=1805.0,
+        )
+        res = physics.check_secondary_eclipse(
+            time_btjd=t_gap,
+            flux=f_gap,
+            t0_btjd=1805.0,
+            t14_hours=7.2,
+            primary_depth_ppm=1200.0,
+            period_posterior=post,
+            flux_err=np.full_like(t_gap, 1.5e-4),
+        )
+        # A 3000 ppm dip is > 1.25x the 1200 ppm primary: cannot be a physical secondary eclipse -> WARN, not FAIL!
+        self.assertNotEqual(res.status, "FAIL")
+
 
 if __name__ == "__main__":
     absltest.main()

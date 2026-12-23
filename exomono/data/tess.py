@@ -70,6 +70,7 @@ class TessLightCurveData(BaseModel):
     mom_centr2: list[float] = Field(default_factory=list)
     pos_corr1: list[float] = Field(default_factory=list)
     pos_corr2: list[float] = Field(default_factory=list)
+    crowdsap: float | None = None
 
     def to_dataframe(self) -> pd.DataFrame:
         n = len(self.time_btjd)
@@ -90,6 +91,8 @@ class TessLightCurveData(BaseModel):
             vals = getattr(self, col)
             if len(vals) == n:
                 data[col] = vals
+        if self.crowdsap is not None and np.isfinite(self.crowdsap) and 0.0 < float(self.crowdsap) <= 1.0:
+            data["crowdsap"] = [float(self.crowdsap)] * n
         return pd.DataFrame(data)
 
 
@@ -222,6 +225,18 @@ def _fits_bytes_to_lc_data(
             arr = np.asarray(data[cname], dtype=float)
             return [float(x) if np.isfinite(x) else float("nan") for x in arr]
 
+        crowdsap_val: float | None = None
+        for hdu_idx in (1, 0):
+            raw_cs = hdul[hdu_idx].header.get("CROWDSAP")
+            if raw_cs is not None:
+                try:
+                    cs_f = float(raw_cs)
+                    if np.isfinite(cs_f) and 0.0 < cs_f <= 1.0:
+                        crowdsap_val = cs_f
+                        break
+                except (TypeError, ValueError):
+                    continue
+
         return TessLightCurveData(
             tic_id=int(tic_id),
             sector=int(sector),
@@ -234,6 +249,7 @@ def _fits_bytes_to_lc_data(
             sap_bkg=_opt_col("SAP_BKG"),
             pos_corr1=_opt_col("POS_CORR1"),
             pos_corr2=_opt_col("POS_CORR2"),
+            crowdsap=crowdsap_val,
         )
 
 
@@ -675,6 +691,15 @@ def _lightkurve_to_lc_data(
         if "quality" in lc.colnames
         else np.zeros(len(time_arr), dtype=np.int64)
     )
+    crowdsap_val: float | None = None
+    raw_cs = getattr(lc, "meta", {}).get("CROWDSAP") if hasattr(lc, "meta") else None
+    if raw_cs is not None:
+        try:
+            cs_f = float(raw_cs)
+            if np.isfinite(cs_f) and 0.0 < cs_f <= 1.0:
+                crowdsap_val = cs_f
+        except (TypeError, ValueError):
+            pass
     return TessLightCurveData(
         tic_id=tic_id,
         sector=sector,
@@ -690,6 +715,7 @@ def _lightkurve_to_lc_data(
         mom_centr2=_safe_float_column(lc, "mom_centr2"),
         pos_corr1=_safe_float_column(lc, "pos_corr1"),
         pos_corr2=_safe_float_column(lc, "pos_corr2"),
+        crowdsap=crowdsap_val,
     )
 
 
@@ -702,6 +728,13 @@ def _dataframe_to_lc_data(
 ) -> TessLightCurveData:
     def _col_float(name: str) -> list[float]:
         return [float(x) for x in df[name].to_numpy()] if name in df.columns else []
+
+    crowdsap_val: float | None = None
+    if "crowdsap" in df.columns and len(df) > 0:
+        arr_cs = df["crowdsap"].to_numpy(dtype=float)
+        fin_cs = arr_cs[np.isfinite(arr_cs) & (arr_cs > 0.0) & (arr_cs <= 1.0)]
+        if fin_cs.size > 0:
+            crowdsap_val = float(fin_cs[0])
 
     return TessLightCurveData(
         tic_id=tic_id,
@@ -718,4 +751,5 @@ def _dataframe_to_lc_data(
         mom_centr2=_col_float("mom_centr2"),
         pos_corr1=_col_float("pos_corr1"),
         pos_corr2=_col_float("pos_corr2"),
+        crowdsap=crowdsap_val,
     )

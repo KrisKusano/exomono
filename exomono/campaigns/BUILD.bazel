@@ -17,6 +17,8 @@ py_library(
         "//exomono/data:archives",
         "//exomono/data:gaia_dr4",
         "//exomono/data:tess",
+        "//exomono/detect:detrend",
+        "//exomono/detect:matched_filter",
         "//exomono/report:dossier",
         "//exomono/report:templates",
         "//exomono/storage:db",
@@ -137,6 +139,24 @@ py_library(
         "@pypi//numpy",
         "@pypi//pandas",
         "@pypi//pydantic",
+    ],
+)
+
+py_test(
+    name = "pipeline_steps_test",
+    size = "medium",
+    srcs = ["pipeline_steps_test.py"],
+    deps = [
+        ":pipeline_steps",
+        "//exomono:config",
+        "//exomono/data:gaia_dr4",
+        "//exomono/data:tess",
+        "//exomono/detect:matched_filter",
+        "//exomono/vet:pixel_vet",
+        "//exomono/vet:schema",
+        "@pypi//absl_py",
+        "@pypi//httpx",
+        "@pypi//numpy",
     ],
 )
 

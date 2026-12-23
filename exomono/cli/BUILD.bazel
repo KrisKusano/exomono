@@ -247,3 +247,36 @@ py_test(
         "@pypi//numpy",
     ],
 )
+
+py_library(
+    name = "run_recall_audit_lib",
+    srcs = ["run_recall_audit.py"],
+    deps = [
+        ":init",
+        "//exomono:config",
+        "//exomono/campaigns:pipeline_steps",
+        "//exomono/data:tess",
+        "//exomono/vet:pixel_vet",
+        "@pypi//absl_py",
+        "@pypi//astropy",
+        "@pypi//numpy",
+        "@pypi//pandas",
+    ],
+)
+
+py_binary(
+    name = "run_recall_audit",
+    srcs = ["run_recall_audit.py"],
+    deps = [":run_recall_audit_lib"],
+)
+
+py_test(
+    name = "run_recall_audit_test",
+    size = "medium",
+    srcs = ["run_recall_audit_test.py"],
+    deps = [
+        ":run_recall_audit_lib",
+        "//exomono:config",
+        "@pypi//absl_py",
+    ],
+)
