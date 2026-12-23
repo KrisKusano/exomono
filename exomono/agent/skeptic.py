@@ -119,7 +119,25 @@ class DeterministicSkepticBackend:
 
         # Threshold-aware adversarial inspection across independent physical checks
         centroid_sig = self._cite(packet, citations, "metrics.difference_image_centroid.centroid_offset_sigma", "sigma")
+        marg_cent = self._cite(packet, citations, "thresholds.marginal_centroid_offset_sigma", "sigma")
         max_cent = self._cite(packet, citations, "thresholds.max_centroid_offset_sigma", "sigma")
+        dia_chk = next((c for c in packet.check_results if c.name == "difference_image_centroid"), None)
+        centroid_unreliable = False
+        if dia_chk is not None and dia_chk.status == "WARN":
+            dia_snr = dia_chk.metrics.get("diff_image_snr")
+            dia_sat = dia_chk.metrics.get("is_saturated")
+            dia_pix = dia_chk.metrics.get("centroid_offset_pix")
+            if bool(dia_sat):
+                centroid_unreliable = True
+            elif isinstance(dia_snr, (int, float)) and float(dia_snr) < 6.0:
+                centroid_unreliable = True
+            elif (
+                isinstance(dia_snr, (int, float))
+                and isinstance(dia_pix, (int, float))
+                and float(dia_pix) < 1.0
+                and float(dia_snr) < 10.0
+            ):
+                centroid_unreliable = True
 
         rp_rjup = self._cite(packet, citations, "metrics.transit_fit_morphology.rp_rjup", "R_Jup")
         warn_rp = self._cite(packet, citations, "thresholds.warn_planet_radius_rjup", "R_Jup")
@@ -155,23 +173,37 @@ class DeterministicSkepticBackend:
             # Check compound borderline FP traps that escaped hard FAIL
             fpp_num = float(fpp_p50) if isinstance(fpp_p50, (int, float)) else 0.0
             nfpp_num = float(nfpp_p50) if isinstance(nfpp_p50, (int, float)) else 0.0
-            cent_num = float(centroid_sig) if isinstance(centroid_sig, (int, float)) else 0.0
+            raw_cent_num = float(centroid_sig) if isinstance(centroid_sig, (int, float)) else 0.0
+            # Never feed WARN-downgraded unreliable/saturated/low-SNR centroid offsets
+            # into hard/hold centroid rules.
+            cent_num = 0.0 if centroid_unreliable else raw_cent_num
+            marg_cent_thresh = float(marg_cent) if isinstance(marg_cent, (int, float)) else 1.8
             rp_num = float(rp_rjup) if isinstance(rp_rjup, (int, float)) else 0.8
             blends_num = int(n_blends) if isinstance(n_blends, (int, float)) else 0
 
-            # Compound borderline risk score: separates real clean/marginal giants from FP traps
+            # Compound borderline risk score: separates real clean/marginal giants from FP traps.
+            # Note: nfpp in [0.02, 0.08) with a clean on-target centroid (< marginal_centroid_offset_sigma,
+            # e.g., wide visual binary hosts like HD 80606) routes to HOLD_NEED_DATA rather than false REJECT.
+            v_shaped_val = packet.metrics.get("transit_fit_morphology", {}).get("v_shaped", False)
+            is_v_shaped = bool(v_shaped_val) if isinstance(v_shaped_val, bool) else False
             borderline_trap = (
                 (fpp_num + 0.02 * jitter >= 0.15)
-                or (nfpp_num >= 0.02)
+                or (nfpp_num >= 0.08)
+                or (nfpp_num >= 0.02 and cent_num >= marg_cent_thresh)
                 or (cent_num + 0.25 * jitter >= 2.3 and blends_num >= 1)
             )
             fpp_hold_val = packet.thresholds.get("fpp_hold_threshold", 0.06)
             fpp_hold_thresh = (
                 float(fpp_hold_val) if isinstance(fpp_hold_val, (int, float)) else 0.06
             )
+            # Reserve HOLD_NEED_DATA strictly for genuine astrophysical ambiguity (not missing
+            # optional external telemetry such as faint-star Gaia RVS or DataLink/SkyBoT timeouts).
             needs_followup_hold = (
                 (fpp_hold_thresh <= fpp_num + 0.01 * jitter < 0.15)
-                or (rp_num > float(warn_rp or 1.5) and cent_num >= 1.8)
+                or (nfpp_num >= 0.02)
+                or (is_v_shaped and rp_num > float(warn_rp or 1.5))
+                or (rp_num > float(warn_rp or 1.5) and cent_num >= marg_cent_thresh)
+                or (blends_num >= 1 and cent_num >= marg_cent_thresh)
             )
 
             if isinstance(fpp_p50, (int, float)) and isinstance(fpp_warn, (int, float)):

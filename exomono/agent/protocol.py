@@ -15,6 +15,7 @@ from exomono.vet.schema import CheckResult, CheckStatus, MetricValue, aggregate_
 def default_vetting_thresholds() -> dict[str, MetricValue]:
     """Active deterministic & Skeptic policy thresholds resolvable via `thresholds.<key>`."""
     return {
+        "marginal_centroid_offset_sigma": 1.8,
         "max_centroid_offset_sigma": 3.0,
         "warn_planet_radius_rjup": 1.5,
         "max_planet_radius_rjup": 2.0,

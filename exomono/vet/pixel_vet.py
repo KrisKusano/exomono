@@ -27,6 +27,7 @@ from scipy import stats
 from exomono import config
 from exomono.constants import (
     DEFAULT_TESS_PRF_SIGMA_PIX,
+    FLAG_TPF_PHOTOMETRY_BAD_MASK,
     TESS_PIXEL_SCALE_ARCSEC,
     TESS_SPOC_CENTROID_SYS_FLOOR_PIX,
 )
@@ -633,6 +634,648 @@ def check_gaia_blend_budget(
             "top_neighbor_source_id": top.source_id if top else None,
             "top_neighbor_sep_arcsec": top.separation_arcsec if top else None,
             "top_neighbor_max_depth_ppm": top.max_apparent_depth_ppm if top else 0.0,
+        },
+        explanation=explanation,
+    )
+
+
+def _linear_wing_baseline(
+    t: np.ndarray,
+    y: np.ndarray,
+    in_mask: np.ndarray,
+    lw_mask: np.ndarray,
+    rw_mask: np.ndarray,
+    oot_mask: np.ndarray,
+    t0_btjd: float,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Interpolate local linear OOT baseline across in-transit and OOT cadences."""
+    fin = np.isfinite(y)
+    lw_ok = lw_mask & fin
+    rw_ok = rw_mask & fin
+    oot_ok = oot_mask & fin
+    if int(np.sum(lw_ok)) >= 3 and int(np.sum(rw_ok)) >= 3:
+        tl = float(np.median(t[lw_ok]))
+        tr = float(np.median(t[rw_ok]))
+        yl = float(np.median(y[lw_ok]))
+        yr = float(np.median(y[rw_ok]))
+        slope = (yr - yl) / max(tr - tl, 1e-6)
+        base_in = yl + slope * (t[in_mask] - tl)
+        base_oot = yl + slope * (t[oot_ok] - tl)
+        return base_in, base_oot, float(np.nanmedian(base_in))
+    if int(np.sum(oot_ok)) >= 10 and float(np.ptp(t[oot_ok])) > 0.2:
+        # Single-sided orbit-edge wing: fit linear trend on the available OOT wing.
+        coeffs = np.polyfit(t[oot_ok] - float(t0_btjd), y[oot_ok], 1)
+        base_in = np.polyval(coeffs, t[in_mask] - float(t0_btjd))
+        base_oot = np.polyval(coeffs, t[oot_ok] - float(t0_btjd))
+        return base_in, base_oot, float(np.nanmedian(base_in))
+    med = float(np.nanmedian(y[oot_ok])) if int(np.sum(oot_ok)) > 0 else float("nan")
+    return (
+        np.full(int(np.sum(in_mask)), med, dtype=float),
+        np.full(int(np.sum(oot_ok)), med, dtype=float),
+        med,
+    )
+
+
+def check_multi_aperture_and_sky_ring(
+    flux_cube: np.ndarray,
+    time_btjd: Sequence[float] | np.ndarray,
+    t0_btjd: float,
+    duration_hours: float,
+    target_col: float,
+    target_row: float,
+    quality: Sequence[int] | np.ndarray | None = None,
+    is_saturated: bool = False,
+    reported_depth_ppm: float | None = None,
+    cfg: config.VettingConfig | None = None,
+) -> CheckResult:
+    """Vet 1x1 / 3x3 / 5x5 aperture depth stability, LC-vs-TPF consistency, and outer sky-ring drops.
+
+    Automates four Campaign 2/3 pixel falsification gates:
+    - Core pointing-jitter dipole (e.g., TIC 232612846 / TIC 470017283): flux shifts out of
+      the 1x1 core into adjacent pixels so `depth_3x3_ppm <= 0` (with `depth_1x1 - depth_3x3 >= 250 ppm`)
+      or `depth_5x5_ppm <= 0` with `depth_3x3_ppm < 0.25 * depth_1x1_ppm` while `depth_1x1_ppm > 100`.
+    - Core brightening / absent target dip (e.g., TIC 193252158 S36 / TIC 470017283 S24):
+      `depth_1x1_ppm <= 0` and `depth_3x3_ppm <= 0` (target brightens or shows zero dip in core).
+    - Severe LC-vs-TPF depth mismatch (e.g., TIC 232612846 S16 t1757.54): reported LC depth
+      `>= 500 ppm` exceeds the TPF 3x3 depth by `> 5x` (and 5x5 depth `< 0.25 * reported_depth`).
+    - Uniform sky-background drop (e.g., TIC 174196657): aperture depth grows
+      rapidly with pixel area (`depth_5x5 / max(depth_1x1, 1) > 4.0` with
+      `outer_ring_snr_drop >= 3.0`, or `outer_ring_snr_drop >= 3.0` explaining
+      >= 50% of the 5x5 flux drop while `depth_5x5 > 1.5 * depth_1x1`).
+    """
+    del cfg
+    cube = np.asarray(flux_cube, dtype=float)
+    t = np.asarray(time_btjd, dtype=float)
+    if cube.ndim != 3 or cube.shape[0] != t.size:
+        raise ValueError(
+            f"flux_cube must have shape (n_times, n_rows, n_cols); got {cube.shape} vs {t.size}."
+        )
+
+    n_times, n_rows, n_cols = cube.shape
+    bad_mask = FLAG_TPF_PHOTOMETRY_BAD_MASK
+    good_t = np.isfinite(t)
+    if quality is not None and len(quality) == n_times:
+        q = np.asarray(quality, dtype=np.int64)
+        good_t &= (q & bad_mask) == 0
+
+    dur_days = max(float(duration_hours) / 24.0, 0.5 / 24.0)
+    in_mask = good_t & (np.abs(t - t0_btjd) <= 0.45 * dur_days)
+    if int(np.sum(in_mask)) < 3:
+        in_mask = good_t & (np.abs(t - t0_btjd) <= 0.50 * dur_days)
+    if int(np.sum(in_mask)) < 2:
+        # Fallback to finite timestamps if all in-transit cadences carried non-zero TPF flags.
+        good_t = np.isfinite(t)
+        in_mask = good_t & (np.abs(t - t0_btjd) <= 0.50 * dur_days)
+
+    oot_win = max(2.5 * dur_days, 1.0)
+    lw_mask = good_t & (t >= t0_btjd - oot_win) & (t <= t0_btjd - 0.65 * dur_days)
+    rw_mask = good_t & (t >= t0_btjd + 0.65 * dur_days) & (t <= t0_btjd + oot_win)
+    oot_mask = lw_mask | rw_mask
+    if int(np.sum(oot_mask)) < 10:
+        lw_mask = good_t & (t <= t0_btjd - 0.65 * dur_days)
+        rw_mask = good_t & (t >= t0_btjd + 0.65 * dur_days)
+        oot_mask = lw_mask | rw_mask
+
+    n_in = int(np.sum(in_mask))
+    n_oot = int(np.sum(oot_mask))
+    if n_in < 2 or n_oot < 5 or n_rows < 3 or n_cols < 3:
+        return CheckResult(
+            name="multi_aperture_sky_ring",
+            status="WARN",
+            score=0.5,
+            metrics={"n_in_cadences": n_in, "n_oot_cadences": n_oot},
+            explanation=(
+                f"Insufficient cadences or stamp size for multi-aperture/sky-ring vetting "
+                f"(n_in={n_in}, n_oot={n_oot}, shape=({n_rows}, {n_cols}))."
+            ),
+        )
+
+    c0 = int(np.clip(round(float(target_col)), 0, n_cols - 1))
+    r0 = int(np.clip(round(float(target_row)), 0, n_rows - 1))
+
+    def _aperture_depth(half: int) -> tuple[float, float, float, int]:
+        r_lo, r_hi = max(0, r0 - half), min(n_rows, r0 + half + 1)
+        c_lo, c_hi = max(0, c0 - half), min(n_cols, c0 + half + 1)
+        sub = cube[:, r_lo:r_hi, c_lo:c_hi]
+        # Exclude permanently dead/unallocated border pixels while marking any cadence
+        # with a transient NaN (e.g., cosmic ray) on an active pixel as NaN instead of 0.
+        oot_fin_frac = np.mean(np.isfinite(sub[oot_mask]), axis=0)
+        static_valid = oot_fin_frac > 0.5
+        if not np.any(static_valid):
+            return float("nan"), float("nan"), float("nan"), 0
+        n_pix = int(np.sum(static_valid))
+        active_vals = sub[:, static_valid]
+        any_missing = np.any(~np.isfinite(active_vals), axis=1)
+        f_ap = np.where(any_missing, np.nan, np.sum(np.where(np.isfinite(active_vals), active_vals, 0.0), axis=1))
+        base_in, base_oot, base_med = _linear_wing_baseline(
+            t, f_ap, in_mask, lw_mask, rw_mask, oot_mask, t0_btjd
+        )
+        in_vals = f_ap[in_mask]
+        fin_in = np.isfinite(in_vals) & np.isfinite(base_in)
+        if not np.any(fin_in) or not np.isfinite(base_med) or base_med <= 0.0:
+            return float("nan"), float("nan"), float("nan"), n_pix
+        flux_drop = float(np.mean(base_in[fin_in] - in_vals[fin_in]))
+        depth_ppm = float(flux_drop / base_med * 1e6)
+        err_ppm = 0.0
+        fin_oot_ap = np.isfinite(f_ap[oot_mask])
+        if int(np.sum(fin_oot_ap)) >= 5 and base_oot.size == int(np.sum(fin_oot_ap)):
+            oot_res_ap = (f_ap[oot_mask][fin_oot_ap] - base_oot) / base_med * 1e6
+            oot_res_ap = oot_res_ap[np.isfinite(oot_res_ap)]
+            if oot_res_ap.size >= 5:
+                med_ap = float(np.median(oot_res_ap))
+                sig_ap = float(1.4826 * np.median(np.abs(oot_res_ap - med_ap)))
+                if not np.isfinite(sig_ap) or sig_ap <= 0.0:
+                    sig_ap = float(np.std(oot_res_ap, ddof=1))
+                if np.isfinite(sig_ap) and sig_ap > 0.0:
+                    err_ppm = float(
+                        sig_ap * np.sqrt(1.0 / max(int(np.sum(fin_in)), 1) + 1.0 / max(oot_res_ap.size, 1))
+                    )
+        return depth_ppm, err_ppm, flux_drop, n_pix
+
+    depth_1x1, err_1x1, _drop_1x1, _ = _aperture_depth(0)
+    depth_3x3, err_3x3, _drop_3x3, _ = _aperture_depth(1)
+    depth_5x5, err_5x5, drop_5x5, n_pix_5x5 = _aperture_depth(2)
+
+    # Outer border sky-ring (exclude bright field stars using bottom 60% OOT median pixels).
+    ring_mask = np.zeros((n_rows, n_cols), dtype=bool)
+    ring_mask[0, :] = True
+    ring_mask[-1, :] = True
+    ring_mask[:, 0] = True
+    ring_mask[:, -1] = True
+    # Avoid target pixels on small cutouts.
+    ap3_mask = np.zeros((n_rows, n_cols), dtype=bool)
+    ap3_mask[max(0, r0 - 1):min(n_rows, r0 + 2), max(0, c0 - 1):min(n_cols, c0 + 2)] = True
+    ring_mask &= ~ap3_mask
+    if not np.any(ring_mask):
+        ring_mask = ~ap3_mask
+
+    oot_slice = cube[oot_mask]
+    oot_has_fin = np.any(np.isfinite(oot_slice), axis=0)
+    oot_img = np.full((n_rows, n_cols), np.nan, dtype=float)
+    if np.any(oot_has_fin):
+        oot_img[oot_has_fin] = np.nanmedian(oot_slice[:, oot_has_fin], axis=0)
+    ring_vals_oot = oot_img[ring_mask]
+    finite_ring = ring_vals_oot[np.isfinite(ring_vals_oot)]
+    outer_ring_delta_eps = 0.0
+    outer_ring_snr_drop = 0.0
+    sky_explained_frac_5x5 = 0.0
+
+    if finite_ring.size >= 4:
+        sky_cut = float(np.percentile(finite_ring, 60.0))
+        sky_mask = ring_mask & np.isfinite(oot_img) & (oot_img <= sky_cut)
+        if int(np.sum(sky_mask)) < 3:
+            sky_mask = ring_mask & np.isfinite(oot_img)
+        sky_sub = cube[:, sky_mask]
+        sky_fin = np.any(np.isfinite(sky_sub), axis=1)
+        ring_ts = np.full(n_times, np.nan, dtype=float)
+        if np.any(sky_fin):
+            ring_ts[sky_fin] = np.nanmean(sky_sub[sky_fin], axis=1)
+        b_in, b_oot, _ = _linear_wing_baseline(
+            t, ring_ts, in_mask, lw_mask, rw_mask, oot_mask, t0_btjd
+        )
+        fin_in_r = np.isfinite(ring_ts[in_mask]) & np.isfinite(b_in)
+        fin_oot_r = np.isfinite(ring_ts[oot_mask])
+        if np.any(fin_in_r) and int(np.sum(fin_oot_r)) >= 5:
+            outer_ring_delta_eps = float(np.mean(ring_ts[in_mask][fin_in_r] - b_in[fin_in_r]))
+            oot_resid = ring_ts[oot_mask][fin_oot_r] - b_oot
+            oot_resid = oot_resid[np.isfinite(oot_resid)]
+            if oot_resid.size >= 5:
+                med_r = float(np.median(oot_resid))
+                sig_r = float(1.4826 * np.median(np.abs(oot_resid - med_r)))
+                if not np.isfinite(sig_r) or sig_r <= 0.0:
+                    sig_r = float(np.std(oot_resid, ddof=1))
+                se_r = sig_r * float(
+                    np.sqrt(1.0 / max(int(np.sum(fin_in_r)), 1) + 1.0 / max(oot_resid.size, 1))
+                )
+                if np.isfinite(se_r) and se_r > 0.0:
+                    outer_ring_snr_drop = float((-outer_ring_delta_eps) / se_r)
+            if np.isfinite(drop_5x5) and drop_5x5 > 0.0 and outer_ring_delta_eps < 0.0:
+                sky_explained_frac_5x5 = float(
+                    (n_pix_5x5 * (-outer_ring_delta_eps)) / max(drop_5x5, 1e-9)
+                )
+
+    ratio_5x5_to_1x1 = (
+        float(depth_5x5 / max(depth_1x1, 1.0))
+        if (np.isfinite(depth_5x5) and np.isfinite(depth_1x1))
+        else float("nan")
+    )
+
+    sig_13 = float(np.hypot(err_1x1, err_3x3)) if (np.isfinite(err_1x1) and np.isfinite(err_3x3)) else 0.0
+    sig_15 = float(np.hypot(err_1x1, err_5x5)) if (np.isfinite(err_1x1) and np.isfinite(err_5x5)) else 0.0
+    is_core_dipole = bool(
+        np.isfinite(depth_1x1)
+        and np.isfinite(depth_3x3)
+        and depth_1x1 > 100.0
+        and (
+            (depth_3x3 <= 0.0 and (depth_1x1 - depth_3x3) >= max(250.0, 2.5 * sig_13))
+            or (
+                np.isfinite(depth_5x5)
+                and depth_5x5 <= 0.0
+                and depth_3x3 < 0.25 * depth_1x1
+                and (depth_1x1 - depth_5x5) >= max(250.0, 2.5 * sig_15)
+            )
+        )
+    )
+    rep_d_valid = (
+        float(reported_depth_ppm)
+        if (reported_depth_ppm is not None and np.isfinite(float(reported_depth_ppm)) and float(reported_depth_ppm) > 0.0)
+        else None
+    )
+    e1_safe = float(err_1x1) if (np.isfinite(err_1x1) and err_1x1 > 0.0) else 0.0
+    e3_safe = float(err_3x3) if (np.isfinite(err_3x3) and err_3x3 > 0.0) else 0.0
+    is_core_brightening = bool(
+        np.isfinite(depth_1x1)
+        and np.isfinite(depth_3x3)
+        and depth_1x1 <= 0.0
+        and depth_3x3 <= 0.0
+        and (
+            (e1_safe > 0.0 and depth_1x1 <= -2.5 * e1_safe)
+            or (e3_safe > 0.0 and depth_3x3 <= -2.5 * e3_safe)
+            or (rep_d_valid is not None and (rep_d_valid - depth_3x3) >= max(3.0 * e3_safe, 250.0))
+            or (e1_safe == 0.0 and e3_safe == 0.0)
+        )
+    )
+    lc_to_tpf_3x3_ratio: float | None = None
+    is_lc_tpf_mismatch = False
+    if (
+        rep_d_valid is not None
+        and rep_d_valid >= 500.0
+        and np.isfinite(depth_3x3)
+    ):
+        rep_d = rep_d_valid
+        if depth_3x3 > 0.0:
+            lc_to_tpf_3x3_ratio = float(rep_d / depth_3x3)
+        else:
+            lc_to_tpf_3x3_ratio = float("inf")
+        depth_5_small = (not np.isfinite(depth_5x5)) or (depth_5x5 < 0.25 * rep_d)
+        sig_mismatch = (rep_d - depth_3x3) >= 3.0 * e3_safe
+        if sig_mismatch and (depth_3x3 <= 0.0 or (lc_to_tpf_3x3_ratio > 5.0 and depth_5_small)):
+            is_lc_tpf_mismatch = True
+
+    is_sky_drop = bool(
+        np.isfinite(depth_5x5)
+        and depth_5x5 > 300.0
+        and (
+            (np.isfinite(ratio_5x5_to_1x1) and ratio_5x5_to_1x1 > 4.0 and outer_ring_snr_drop >= 3.0)
+            or (
+                outer_ring_snr_drop >= 3.0
+                and sky_explained_frac_5x5 >= 0.50
+                and np.isfinite(depth_1x1)
+                and depth_5x5 > 1.5 * max(depth_1x1, 1.0)
+            )
+        )
+    )
+
+    reasons: list[str] = []
+    if is_core_dipole:
+        reasons.append(
+            f"core pointing-jitter dipole (depth_1x1={depth_1x1:.0f} ppm, "
+            f"depth_3x3={depth_3x3:.0f} ppm, depth_5x5={depth_5x5:.0f} ppm)"
+        )
+    if is_core_brightening:
+        reasons.append(
+            f"core brightening / absent target dip (depth_1x1={depth_1x1:.0f} ppm, "
+            f"depth_3x3={depth_3x3:.0f} ppm, depth_5x5={depth_5x5:.0f} ppm)"
+        )
+    if is_lc_tpf_mismatch:
+        ratio_txt = f"{lc_to_tpf_3x3_ratio:.1f}x" if (lc_to_tpf_3x3_ratio is not None and np.isfinite(lc_to_tpf_3x3_ratio)) else "inf"
+        reasons.append(
+            f"severe LC-vs-TPF depth mismatch (reported={float(reported_depth_ppm or 0.0):.0f} ppm vs "
+            f"TPF 3x3={depth_3x3:.0f} ppm, ratio={ratio_txt})"
+        )
+    if is_sky_drop:
+        reasons.append(
+            f"uniform sky-background drop (depth_5x5/1x1={ratio_5x5_to_1x1:.2f}, "
+            f"outer_ring={outer_ring_delta_eps:+.2f} e-/s [{outer_ring_snr_drop:.1f} sigma], "
+            f"sky_explained_5x5={100.0 * sky_explained_frac_5x5:.0f}%)"
+        )
+
+    if reasons:
+        if is_saturated:
+            status: CheckStatus = "WARN"
+            score = 0.4
+            explanation = (
+                "Multi-aperture/sky-ring anomaly downgraded to WARN due to saturated-star guard: "
+                + "; ".join(reasons)
+            )
+        else:
+            status = "FAIL"
+            score = 0.0
+            explanation = "Pixel multi-aperture/sky-ring falsification: " + "; ".join(reasons)
+    elif outer_ring_snr_drop >= 3.0 or (np.isfinite(ratio_5x5_to_1x1) and ratio_5x5_to_1x1 > 3.0 and depth_5x5 > 300.0):
+        status = "WARN"
+        score = 0.5
+        explanation = (
+            f"Moderate aperture growth or sky-ring dip (1x1={depth_1x1:.0f}, 3x3={depth_3x3:.0f}, "
+            f"5x5={depth_5x5:.0f} ppm; outer_ring_snr_drop={outer_ring_snr_drop:.1f})."
+        )
+    else:
+        status = "PASS"
+        score = 1.0
+        explanation = (
+            f"Stable multi-aperture depth and quiet outer sky ring "
+            f"(1x1={depth_1x1:.0f}, 3x3={depth_3x3:.0f}, 5x5={depth_5x5:.0f} ppm; "
+            f"outer_ring={outer_ring_delta_eps:+.2f} e-/s [{outer_ring_snr_drop:.1f} sigma])."
+        )
+
+    return CheckResult(
+        name="multi_aperture_sky_ring",
+        status=status,
+        score=score,
+        metrics={
+            "depth_1x1_ppm": float(depth_1x1) if np.isfinite(depth_1x1) else None,
+            "depth_3x3_ppm": float(depth_3x3) if np.isfinite(depth_3x3) else None,
+            "depth_5x5_ppm": float(depth_5x5) if np.isfinite(depth_5x5) else None,
+            "ratio_5x5_to_1x1": float(ratio_5x5_to_1x1) if np.isfinite(ratio_5x5_to_1x1) else None,
+            "lc_to_tpf_3x3_ratio": (
+                float(lc_to_tpf_3x3_ratio)
+                if (lc_to_tpf_3x3_ratio is not None and np.isfinite(lc_to_tpf_3x3_ratio))
+                else None
+            ),
+            "outer_ring_delta_eps": float(outer_ring_delta_eps),
+            "outer_ring_snr_drop": float(outer_ring_snr_drop),
+            "sky_explained_frac_5x5": float(sky_explained_frac_5x5),
+            "is_saturated": bool(is_saturated),
+        },
+        explanation=explanation,
+    )
+
+
+def check_comoving_field_centroid(
+    flux_cube: np.ndarray,
+    time_btjd: Sequence[float] | np.ndarray,
+    t0_btjd: float,
+    duration_hours: float,
+    target_col: float,
+    target_row: float,
+    quality: Sequence[int] | np.ndarray | None = None,
+    min_field_star_sep_pix: float = 3.0,
+    min_target_shift_pix: float = 0.004,
+    min_cos_similarity: float = 0.85,
+    is_saturated: bool = False,
+    cfg: config.VettingConfig | None = None,
+) -> CheckResult:
+    """Detect global spacecraft attitude drift via co-moving target & field-star centroids.
+
+    Detects isolated bright field stars inside the TPF cutout at distance >= 3.0 px
+    from the target and compares local linear-detrended in-transit centroid shift
+    vectors `dr_target` and `dr_field` (automating the TIC 236062374 falsification).
+    """
+    del cfg
+    cube = np.asarray(flux_cube, dtype=float)
+    t = np.asarray(time_btjd, dtype=float)
+    if cube.ndim != 3 or cube.shape[0] != t.size:
+        raise ValueError(
+            f"flux_cube must have shape (n_times, n_rows, n_cols); got {cube.shape} vs {t.size}."
+        )
+
+    n_times, n_rows, n_cols = cube.shape
+    bad_mask = FLAG_TPF_PHOTOMETRY_BAD_MASK
+    good_t = np.isfinite(t)
+    if quality is not None and len(quality) == n_times:
+        q = np.asarray(quality, dtype=np.int64)
+        good_t &= (q & bad_mask) == 0
+
+    dur_days = max(float(duration_hours) / 24.0, 0.5 / 24.0)
+    in_mask = good_t & (np.abs(t - t0_btjd) <= 0.45 * dur_days)
+    if int(np.sum(in_mask)) < 3:
+        in_mask = good_t & (np.abs(t - t0_btjd) <= 0.50 * dur_days)
+    if int(np.sum(in_mask)) < 2:
+        good_t = np.isfinite(t)
+        in_mask = good_t & (np.abs(t - t0_btjd) <= 0.50 * dur_days)
+
+    oot_win = max(2.5 * dur_days, 1.5)
+    lw_mask = good_t & (t >= t0_btjd - oot_win) & (t <= t0_btjd - 0.65 * dur_days)
+    rw_mask = good_t & (t >= t0_btjd + 0.65 * dur_days) & (t <= t0_btjd + oot_win)
+    oot_mask = lw_mask | rw_mask
+    if int(np.sum(oot_mask)) < 10:
+        lw_mask = good_t & (t <= t0_btjd - 0.65 * dur_days)
+        rw_mask = good_t & (t >= t0_btjd + 0.65 * dur_days)
+        oot_mask = lw_mask | rw_mask
+    has_two_sided_wings = int(np.sum(lw_mask)) >= 3 and int(np.sum(rw_mask)) >= 3
+
+    n_in = int(np.sum(in_mask))
+    n_oot = int(np.sum(oot_mask))
+    if n_in < 2 or n_oot < 5 or n_rows < 5 or n_cols < 5:
+        return CheckResult(
+            name="comoving_field_centroid",
+            status="WARN",
+            score=0.5,
+            metrics={"n_in_cadences": n_in, "n_oot_cadences": n_oot, "n_field_stars": 0},
+            explanation="Insufficient cadences or cutout size for co-moving field centroid vetting.",
+        )
+
+    oot_co_slice = cube[oot_mask]
+    oot_co_fin = np.any(np.isfinite(oot_co_slice), axis=0)
+    oot_img = np.full((n_rows, n_cols), np.nan, dtype=float)
+    if np.any(oot_co_fin):
+        oot_img[oot_co_fin] = np.nanmedian(oot_co_slice[:, oot_co_fin], axis=0)
+    fin_img = oot_img[np.isfinite(oot_img)]
+    if fin_img.size < 9:
+        return CheckResult(
+            name="comoving_field_centroid",
+            status="WARN",
+            score=0.5,
+            metrics={"n_field_stars": 0},
+            explanation="Insufficient finite TPF pixels for co-moving field centroid vetting.",
+        )
+
+    sky_bg = float(np.percentile(fin_img, 20.0))
+    sky_pix = fin_img[fin_img <= np.percentile(fin_img, 60.0)]
+    sky_med = float(np.median(sky_pix)) if sky_pix.size else sky_bg
+    sky_sig = float(1.4826 * np.median(np.abs(sky_pix - sky_med))) if sky_pix.size else 1.0
+    sky_sig = max(sky_sig, 1e-6)
+
+    # Detect isolated bright field stars (>= min_field_star_sep_pix away, interior 3x3 local maxima).
+    field_stars: list[tuple[float, int, int]] = []
+    for r in range(1, n_rows - 1):
+        for c in range(1, n_cols - 1):
+            if float(np.hypot(c - target_col, r - target_row)) < float(min_field_star_sep_pix):
+                continue
+            val = float(oot_img[r, c])
+            if not np.isfinite(val):
+                continue
+            patch = oot_img[r - 1:r + 2, c - 1:c + 2]
+            if val >= float(np.nanmax(patch)) and (val - sky_bg) >= max(20.0 * sky_sig, 50.0):
+                field_stars.append((val - sky_bg, c, r))
+    field_stars.sort(reverse=True)
+
+    cad_has_fin = np.any(np.isfinite(cube), axis=(1, 2))
+    bg_t = np.full(n_times, np.nan, dtype=float)
+    if np.any(cad_has_fin):
+        bg_t[cad_has_fin] = np.nanpercentile(cube[cad_has_fin], 20.0, axis=(1, 2))
+
+    def _measure_shift(c_cen: float, r_cen: float) -> tuple[float, float, float, float, float]:
+        c0 = int(np.clip(round(c_cen), 1, n_cols - 2))
+        r0 = int(np.clip(round(r_cen), 1, n_rows - 2))
+        sub = np.maximum(cube[:, r0 - 1:r0 + 2, c0 - 1:c0 + 2] - bg_t[:, None, None], 0.0)
+        cc, rr = np.meshgrid(
+            np.arange(c0 - 1, c0 + 2, dtype=float),
+            np.arange(r0 - 1, r0 + 2, dtype=float),
+        )
+        fsum = np.nansum(sub, axis=(1, 2))
+        cx = np.where(fsum > 0.0, np.nansum(sub * cc[None, :, :], axis=(1, 2)) / np.maximum(fsum, 1e-12), np.nan)
+        cy = np.where(fsum > 0.0, np.nansum(sub * rr[None, :, :], axis=(1, 2)) / np.maximum(fsum, 1e-12), np.nan)
+
+        def _delta_and_se(series: np.ndarray) -> tuple[float, float, float]:
+            b_in, b_oot, _ = _linear_wing_baseline(
+                t, series, in_mask, lw_mask, rw_mask, oot_mask, t0_btjd
+            )
+            fin_in = np.isfinite(series[in_mask]) & np.isfinite(b_in)
+            fin_oot = np.isfinite(series[oot_mask])
+            if not np.any(fin_in) or int(np.sum(fin_oot)) < 5:
+                return 0.0, float("inf"), float("inf")
+            dval = float(np.mean(series[in_mask][fin_in] - b_in[fin_in]))
+            resid_all = series[oot_mask][fin_oot] - b_oot
+            t_oot_fin = t[oot_mask][fin_oot]
+            ok_res = np.isfinite(resid_all) & np.isfinite(t_oot_fin)
+            resid = resid_all[ok_res]
+            t_res = t_oot_fin[ok_res]
+            if resid.size < 5:
+                return dval, float("inf"), float("inf")
+            med_r = float(np.median(resid))
+            sig = float(1.4826 * np.median(np.abs(resid - med_r)))
+            if not np.isfinite(sig) or sig <= 0.0:
+                sig = float(np.std(resid, ddof=1))
+            se_white = sig * float(
+                np.sqrt(1.0 / max(int(np.sum(fin_in)), 1) + 1.0 / max(resid.size, 1))
+            )
+            # Red-noise-aware uncertainty floor from transit-timescale OOT block means
+            # (prevents smooth thermal/DVA flexure on 2-min cadence from producing 10-20 sigma
+            # white-noise SNR on 0.001-0.003 px shifts of real bright planets).
+            blk_days = max(0.35 * dur_days, 0.08)
+            bins = np.floor((t_res - float(t_res[0])) / blk_days).astype(np.int64)
+            bmeans = [
+                float(np.mean(resid[bins == b]))
+                for b in np.unique(bins)
+                if int(np.sum(bins == b)) >= 3
+            ]
+            if len(bmeans) >= 4:
+                bm_arr = np.asarray(bmeans, dtype=float)
+                se_red = float(1.4826 * np.median(np.abs(bm_arr - float(np.median(bm_arr)))))
+            else:
+                se_red = se_white
+            se_eff = max(se_white, se_red, 1e-9)
+            return dval, max(se_white, 1e-9), se_eff
+
+        dx, swx, srx = _delta_and_se(cx)
+        dy, swy, sry = _delta_and_se(cy)
+        norm = float(np.hypot(dx, dy))
+        snr_white = float(np.hypot(dx / swx, dy / swy)) if (np.isfinite(swx) and np.isfinite(swy)) else 0.0
+        snr_red = float(np.hypot(dx / srx, dy / sry)) if (np.isfinite(srx) and np.isfinite(sry)) else 0.0
+        return dx, dy, norm, snr_red, snr_white
+
+    tdx, tdy, t_norm, t_snr, _t_snr_w = _measure_shift(target_col, target_row)
+
+    if not field_stars:
+        return CheckResult(
+            name="comoving_field_centroid",
+            status="PASS",
+            score=1.0,
+            metrics={
+                "n_field_stars": 0,
+                "target_shift_pix": float(t_norm),
+                "target_shift_snr": float(t_snr),
+                "field_shift_pix": None,
+                "field_shift_snr": None,
+                "cosine_similarity": None,
+                "magnitude_ratio": None,
+            },
+            explanation=(
+                f"No isolated bright field star (>= {min_field_star_sep_pix:.1f} px) in TPF cutout "
+                f"(target local centroid shift={t_norm:.5f} px)."
+            ),
+        )
+
+    best_match: dict[str, float | int | bool] | None = None
+    for _peak, fc, fr in field_stars[:5]:
+        fdx, fdy, f_norm, f_snr, f_snr_w = _measure_shift(float(fc), float(fr))
+        if t_norm <= 0.0 or f_norm <= 0.0:
+            cos_sim = 0.0
+            mag_ratio = 0.0
+        else:
+            cos_sim = float((tdx * fdx + tdy * fdy) / (t_norm * f_norm))
+            mag_ratio = float(t_norm / f_norm)
+
+        # Criterion 1: Explicit global attitude jump (> min_target_shift_pix, cos > 0.85, 0.5 <= ratio <= 2.0).
+        step_fail = bool(
+            t_norm > float(min_target_shift_pix)
+            and cos_sim > float(min_cos_similarity)
+            and 0.5 <= mag_ratio <= 2.0
+            and t_snr >= 2.5
+            and f_snr >= 2.5
+        )
+        # Criterion 2: Red-noise-calibrated co-moving local pointing excursion (e.g., TIC 236062374 S15)
+        # requiring red-noise-aware target SNR >= 3.0 so smooth 2-min DVA flexure never false-kills.
+        excursion_fail = bool(
+            t_norm >= 0.0010
+            and t_snr >= 3.0
+            and f_snr >= 1.0
+            and f_snr_w >= 3.0
+            and cos_sim > float(min_cos_similarity)
+            and 0.4 <= mag_ratio <= 2.5
+        )
+        triggered = step_fail or excursion_fail
+        rec = {
+            "field_col": int(fc),
+            "field_row": int(fr),
+            "field_shift_pix": float(f_norm),
+            "field_shift_snr": float(f_snr),
+            "cosine_similarity": float(cos_sim),
+            "magnitude_ratio": float(mag_ratio),
+            "triggered": triggered,
+        }
+        if best_match is None or (triggered and not best_match["triggered"]) or (
+            triggered == best_match["triggered"] and cos_sim > float(best_match["cosine_similarity"])
+        ):
+            best_match = rec
+
+    assert best_match is not None
+    if bool(best_match["triggered"]):
+        if is_saturated or not has_two_sided_wings:
+            status: CheckStatus = "WARN"
+            score = 0.4
+            guard_reason = "saturated host" if is_saturated else "one-sided orbit-edge baseline (post-downlink thermal curvature)"
+            explanation = (
+                f"Co-moving target/field centroid shift downgraded to WARN due to {guard_reason} "
+                f"(|dr_t|={t_norm:.5f} px [{t_snr:.1f}s], |dr_f|={best_match['field_shift_pix']:.5f} px "
+                f"[{best_match['field_shift_snr']:.1f}s], cos={best_match['cosine_similarity']:+.3f}, "
+                f"ratio={best_match['magnitude_ratio']:.2f})."
+            )
+        else:
+            status = "FAIL"
+            score = 0.0
+            explanation = (
+                f"Co-moving global spacecraft attitude drift detected: target shifted "
+                f"|dr_t|={t_norm:.5f} px ({t_snr:.1f} sigma) alongside field star "
+                f"({best_match['field_col']},{best_match['field_row']}) "
+                f"|dr_f|={best_match['field_shift_pix']:.5f} px ({best_match['field_shift_snr']:.1f} sigma), "
+                f"cos={best_match['cosine_similarity']:+.3f}, ratio={best_match['magnitude_ratio']:.2f}."
+            )
+    else:
+        status = "PASS"
+        score = 1.0
+        explanation = (
+            f"No co-moving spacecraft attitude drift across {len(field_stars)} field star(s) "
+            f"(|dr_t|={t_norm:.5f} px, |dr_f|={best_match['field_shift_pix']:.5f} px, "
+            f"cos={best_match['cosine_similarity']:+.3f}, ratio={best_match['magnitude_ratio']:.2f})."
+        )
+
+    return CheckResult(
+        name="comoving_field_centroid",
+        status=status,
+        score=score,
+        metrics={
+            "n_field_stars": len(field_stars),
+            "target_shift_pix": float(t_norm),
+            "target_shift_snr": float(t_snr),
+            "field_col": int(best_match["field_col"]),
+            "field_row": int(best_match["field_row"]),
+            "field_shift_pix": float(best_match["field_shift_pix"]),
+            "field_shift_snr": float(best_match["field_shift_snr"]),
+            "cosine_similarity": float(best_match["cosine_similarity"]),
+            "magnitude_ratio": float(best_match["magnitude_ratio"]),
+            "is_saturated": bool(is_saturated),
         },
         explanation=explanation,
     )

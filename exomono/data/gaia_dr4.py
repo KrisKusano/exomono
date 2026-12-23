@@ -17,9 +17,10 @@ import csv
 import io
 import json
 import math
+import random
 import threading
 import time
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 import xml.etree.ElementTree as ET
 
 from absl import logging
@@ -34,6 +35,11 @@ from exomono.constants import BTJD_OFFSET
 from exomono.storage.cache_manager import CacheTier, TieredCacheManager
 
 GAIA_TAP_SYNC_URL = "https://gea.esac.esa.int/tap-server/tap/sync"
+GAIA_TAP_MIRROR_URLS: tuple[str, ...] = (
+    "https://gea.esac.esa.int/tap-server/tap/sync",
+    "https://gaia.aip.de/tap/sync",
+)
+_RETRYABLE_TAP_STATUS = frozenset({429, 502, 503, 504})
 GAIA_DATALINK_URL = "https://gea.esac.esa.int/data-server/datalink/links"
 MAST_INVOKE_URL = "https://mast.stsci.edu/api/v0/invoke"
 
@@ -164,6 +170,197 @@ def adaptive_blend_delta_mag(
     return float(2.5 * math.log10(max_eb_depth / depth_frac) + safety_margin_mag)
 
 
+# Ordered list of error-bearing fitted parameters in `gaiadr4.nss_two_body_orbit`
+# matching live ESA Gaia DR4 TAP `tap_schema.columns` column_index order for `bit_index`.
+NSS_TWO_BODY_CORR_PARAMS: tuple[str, ...] = (
+    "ra",
+    "dec",
+    "parallax",
+    "pmra",
+    "pmdec",
+    "period",
+    "t_periastron",
+    "eccentricity",
+    "inclination",
+    "arg_periastron",
+    "pos_ascending_node",
+    "semi_major_axis",
+    "a_thiele_innes",
+    "b_thiele_innes",
+    "f_thiele_innes",
+    "g_thiele_innes",
+    "astrometric_jitter",
+    "flux_factor_cms_vim",
+    "center_of_mass_velocity",
+    "semi_amplitude_primary",
+    "semi_amplitude_secondary",
+    "velocity_scan_angle_sine1",
+    "velocity_scan_angle_cosine1",
+    "velocity_scan_angle_sine2",
+    "velocity_scan_angle_cosine2",
+    "esinw",
+    "ecosw",
+    "mass_ratio",
+    "fill_factor_primary",
+    "fill_factor_secondary",
+    "temperature_primary",
+    "temperature_secondary",
+    "temperature_ratio",
+)
+
+ASTROMETRIC_ORBIT_SOLUTION_TYPES: tuple[str, ...] = (
+    "AstroSpectroSB1",
+    "Orbital",
+    "OrbitalAlternative",
+    "OrbitalPoorlyConstrained",
+)
+
+
+def _parse_corr_vec(raw_corr: Any) -> np.ndarray | None:
+    """Parse Gaia `correlations` / `corr_vec` from list, ndarray, or string representation."""
+    if raw_corr is None:
+        return None
+    if isinstance(raw_corr, str):
+        cleaned = raw_corr.strip().strip("[](){}")
+        if not cleaned:
+            return None
+        parts = [p.strip() for p in cleaned.replace(";", ",").split(",") if p.strip()]
+        try:
+            arr = np.asarray([float(p) for p in parts], dtype=float)
+        except ValueError:
+            return None
+    else:
+        try:
+            arr = np.asarray(raw_corr, dtype=float).ravel()
+        except (TypeError, ValueError):
+            return None
+    if arr.size == 0 or not np.all(np.isfinite(arr)):
+        return None
+    return arr
+
+
+def extract_nss_orbit_subcovariance(
+    row: dict[str, Any],
+    target_params: Sequence[str],
+    param_errors: Sequence[float],
+    param_order: Sequence[str] = NSS_TWO_BODY_CORR_PARAMS,
+) -> np.ndarray | None:
+    """Unpack full DR4 `correlations` + `bit_index` and extract the sub-covariance for `target_params`.
+
+    Handles:
+    1. Compact direct vectors matching `len(target_params)` (e.g. `len == 21` for 7 parameters
+       when `bit_index` is absent or matches the 7 target bits).
+    2. Full Gaia DR4 `nss_two_body_orbit` correlation vectors of any size `m*(m-1)/2` with
+       `bit_index` selecting active columns from `param_order`.
+    3. Full correlation vectors without `bit_index`, inferring active columns from finite
+       non-null entries in `row` whose count `m` uniquely matches `m*(m-1)/2 == len(corr_vec)`.
+    """
+    corr_arr = _parse_corr_vec(row.get("correlations") if row.get("correlations") is not None else row.get("corr_vec"))
+    if corr_arr is None:
+        return None
+
+    errs = np.asarray(param_errors, dtype=float)
+    n_t = len(target_params)
+    if errs.size != n_t or not np.all(np.isfinite(errs)):
+        return None
+
+    raw_bit = row.get("bit_index")
+    bit_idx: int | None = None
+    if raw_bit is not None and raw_bit != "":
+        try:
+            bit_idx = int(raw_bit)
+            if bit_idx <= 0:
+                bit_idx = None
+        except (TypeError, ValueError):
+            bit_idx = None
+
+    # Case 1: Compact direct vector (e.g. len == 21 for 7 target parameters) without bit_index.
+    if bit_idx is None and corr_arr.size == n_t * (n_t - 1) // 2:
+        try:
+            cov = unpack_gaia_corr_matrix(errs, corr_arr)
+            return _ensure_psd_cov(cov)
+        except ValueError:
+            return None
+
+    # Determine ordered active parameter names corresponding to corr_arr.
+    active_names: list[str] | None = None
+    if bit_idx is not None:
+        bits_set = [i for i in range(len(param_order)) if (bit_idx >> i) & 1]
+        m = len(bits_set)
+        if m * (m - 1) // 2 == corr_arr.size:
+            active_names = [param_order[i] for i in bits_set]
+        elif bit_idx.bit_count() == n_t and corr_arr.size == n_t * (n_t - 1) // 2:
+            # Compact bitmask directly indexing target_params.
+            active_names = list(target_params)
+
+    if active_names is None:
+        # Infer active columns from non-null error-bearing parameters in `row`.
+        inferred = [
+            p
+            for p in param_order
+            if row.get(p) is not None and row.get(f"{p}_error") is not None
+        ]
+        m = len(inferred)
+        if m * (m - 1) // 2 == corr_arr.size:
+            active_names = inferred
+
+    if active_names is None:
+        return None
+
+    m = len(active_names)
+    if m < 2 or m * (m - 1) // 2 != corr_arr.size:
+        return None
+
+    # Build full m x m correlation matrix (column-major upper triangle == row-major lower triangle).
+    corr_full = np.eye(m, dtype=float)
+    k = 0
+    for row_pos in range(1, m):
+        for col_pos in range(row_pos):
+            val = float(corr_arr[k])
+            if abs(val) > 1.0001:
+                return None
+            val = float(np.clip(val, -1.0, 1.0))
+            corr_full[row_pos, col_pos] = val
+            corr_full[col_pos, row_pos] = val
+            k += 1
+
+    name_to_pos = {name: idx for idx, name in enumerate(active_names)}
+    sub_corr = np.eye(n_t, dtype=float)
+    n_matched = 0
+    for i, pi in enumerate(target_params):
+        if pi in name_to_pos:
+            n_matched += 1
+        for j in range(i):
+            pj = target_params[j]
+            if pi in name_to_pos and pj in name_to_pos:
+                v = float(corr_full[name_to_pos[pi], name_to_pos[pj]])
+                sub_corr[i, j] = v
+                sub_corr[j, i] = v
+
+    if n_matched < 2:
+        return None
+
+    cov = sub_corr * np.outer(errs, errs)
+    return _ensure_psd_cov(cov)
+
+
+def _ensure_psd_cov(cov: np.ndarray) -> np.ndarray | None:
+    """Validate symmetry and positive semi-definiteness, clamping tiny numerical negatives."""
+    sym = 0.5 * (cov + cov.T)
+    if not np.all(np.isfinite(sym)):
+        return None
+    eigvals, eigvecs = np.linalg.eigh(sym)
+    max_eig = float(np.max(eigvals)) if eigvals.size > 0 else 0.0
+    min_eig = float(np.min(eigvals)) if eigvals.size > 0 else 0.0
+    if min_eig < -max(1e-5, 1e-3 * max(max_eig, 1.0)):
+        return None
+    if min_eig < 0.0:
+        eigvals = np.maximum(eigvals, 0.0)
+        sym = (eigvecs * eigvals) @ eigvecs.T
+        sym = 0.5 * (sym + sym.T)
+    return sym
+
+
 def unpack_gaia_corr_matrix(
     errors: np.ndarray,
     corr_vec: np.ndarray,
@@ -251,13 +448,19 @@ class GaiaDR4Client:
         datalink_timeout_sec: float = 5.0,
         datalink_download_timeout_sec: float = 12.0,
         datalink_cooldown_sec: float = 180.0,
-        max_concurrent_requests: int = 4,
+        max_concurrent_requests: int = 3,
         datalink_error_threshold: int = 3,
+        tap_mirror_urls: Sequence[str] | None = None,
+        tap_max_retries: int = 3,
+        tap_retry_backoff_base_sec: float = 1.5,
     ) -> None:
         self._cache = cache
         self._owns_client = http_client is None
         self._http = http_client or httpx.Client(timeout=timeout_sec)
         self._tap_url = tap_url
+        self._tap_mirror_urls = tuple(tap_mirror_urls) if tap_mirror_urls is not None else GAIA_TAP_MIRROR_URLS
+        self._tap_max_retries = max(0, int(tap_max_retries))
+        self._tap_retry_backoff_base_sec = max(0.0, float(tap_retry_backoff_base_sec))
         self._datalink_url = datalink_url
         self._datalink_timeout_sec = min(float(timeout_sec), float(datalink_timeout_sec))
         self._datalink_download_timeout_sec = min(
@@ -294,23 +497,439 @@ class GaiaDR4Client:
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self.close()
 
-    def query_adql(self, adql: str) -> list[dict[str, Any]]:
-        """Execute a synchronous ADQL query and return rows as dicts."""
-        with self._semaphore:
-            resp = self._http.post(
-                self._tap_url,
-                data={
-                    "REQUEST": "doQuery",
-                    "LANG": "ADQL",
-                    "FORMAT": "json",
-                    "QUERY": adql,
-                },
+    def query_adql(
+        self,
+        adql: str,
+        max_retries: int | None = None,
+        enable_mirror_failover: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Execute a synchronous ADQL query with bounded backoff and TAP mirror failover."""
+        retries = self._tap_max_retries if max_retries is None else max(0, int(max_retries))
+        if enable_mirror_failover and self._tap_url == GAIA_TAP_SYNC_URL:
+            urls: tuple[str, ...] = self._tap_mirror_urls
+        else:
+            urls = (self._tap_url,)
+
+        last_exc: Exception | None = None
+        for url_idx, url in enumerate(urls):
+            for attempt in range(retries + 1):
+                try:
+                    with self._semaphore:
+                        resp = self._http.post(
+                            url,
+                            data={
+                                "REQUEST": "doQuery",
+                                "LANG": "ADQL",
+                                "FORMAT": "json",
+                                "QUERY": adql,
+                            },
+                        )
+                    if resp.status_code in _RETRYABLE_TAP_STATUS:
+                        if attempt < retries:
+                            if self._tap_retry_backoff_base_sec > 0.0:
+                                delay = min(
+                                    15.0,
+                                    (self._tap_retry_backoff_base_sec ** attempt)
+                                    + random.uniform(0.1, 0.6),
+                                )
+                                time.sleep(delay)
+                            continue
+                        resp.raise_for_status()
+                    resp.raise_for_status()
+                    payload = resp.json()
+                    col_names = [col["name"] for col in payload.get("metadata", [])]
+                    rows = payload.get("data", [])
+                    return [dict(zip(col_names, row)) for row in rows]
+                except httpx.HTTPStatusError as exc:
+                    last_exc = exc
+                    status_code = exc.response.status_code if exc.response is not None else 0
+                    if status_code not in _RETRYABLE_TAP_STATUS:
+                        raise
+                    if attempt < retries:
+                        if self._tap_retry_backoff_base_sec > 0.0:
+                            delay = min(
+                                15.0,
+                                (self._tap_retry_backoff_base_sec ** attempt)
+                                + random.uniform(0.1, 0.6),
+                            )
+                            time.sleep(delay)
+                        continue
+                    if url_idx + 1 < len(urls):
+                        logging.warning(
+                            "Gaia TAP %s returned HTTP %d after %d attempts; failing over to %s.",
+                            url,
+                            status_code,
+                            retries + 1,
+                            urls[url_idx + 1],
+                        )
+                    break
+                except (httpx.TransportError, json.JSONDecodeError) as exc:
+                    last_exc = exc
+                    if attempt < retries:
+                        if self._tap_retry_backoff_base_sec > 0.0:
+                            delay = min(
+                                15.0,
+                                (self._tap_retry_backoff_base_sec ** attempt)
+                                + random.uniform(0.1, 0.6),
+                            )
+                            time.sleep(delay)
+                        continue
+                    if url_idx + 1 < len(urls):
+                        logging.warning(
+                            "Gaia TAP %s timed out / failed (%s) after %d attempts; failing over to %s.",
+                            url,
+                            exc,
+                            retries + 1,
+                            urls[url_idx + 1],
+                        )
+                    break
+        assert last_exc is not None
+        raise last_exc
+
+    def fetch_unclaimed_exoplanet_candidates(
+        self,
+        min_period_days: float = 20.0,
+        max_period_days: float = 3000.0,
+        min_significance: float = 3.0,
+        edge_on_only: bool = True,
+        only_unclaimed: bool = True,
+        max_rows: int | None = 20000,
+        filter_luminous_impostors: bool = True,
+        min_p_dark: float = 0.2,
+        max_fluxratio: float = 0.05,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Schema-aware DR4 query joining `gaia_exoplanet_candidates` with NSS orbit, mass, source & validation tables."""
+        warnings: list[str] = []
+        avail_raw = set(self.list_dr4_tables())
+
+        def _has_table(full_name: str) -> bool:
+            short = full_name.split(".", 1)[-1]
+            return full_name in avail_raw or short in avail_raw
+
+        cand_tbl = "gaiadr4.gaia_exoplanet_candidates"
+        orb_tbl = "gaiadr4.nss_two_body_orbit"
+        src_tbl = "gaiadr4.gaia_source"
+        mass_tbl = "gaiadr4.nss_masses"
+        val_tbl = "gaiadr4.nss_orbital_alternative_validation_criteria_k1_a0"
+
+        if not _has_table(cand_tbl) or not _has_table(orb_tbl):
+            warnings.append(
+                f"Required Gaia DR4 tables missing from TAP catalog ({cand_tbl}, {orb_tbl})."
             )
-            resp.raise_for_status()
-            payload = resp.json()
-        col_names = [col["name"] for col in payload.get("metadata", [])]
-        rows = payload.get("data", [])
-        return [dict(zip(col_names, row)) for row in rows]
+            return [], warnings
+
+        cand_schema = self.introspect_table_schema(cand_tbl)
+        orb_schema = self.introspect_table_schema(orb_tbl)
+
+        src_schema: TableSchema | None = None
+        if _has_table(src_tbl):
+            try:
+                src_schema = self.introspect_table_schema(src_tbl)
+            except Exception as exc:  # pylint: disable=broad-except
+                warnings.append(f"Schema introspection for {src_tbl} failed: {exc}")
+
+        sel_cols: list[str] = []
+        # Use COALESCE(o.ra, g.ra) / COALESCE(o.dec, g.dec) and proper motions so rows
+        # where nss_two_body_orbit has NULL astrometric coordinates are never dropped.
+        for coord_col in ("ra", "dec", "pmra", "pmdec"):
+            o_has = orb_schema.has_column(coord_col)
+            g_has = src_schema is not None and src_schema.has_column(coord_col)
+            if o_has and g_has:
+                sel_cols.append(f"COALESCE(o.{coord_col}, g.{coord_col}) AS {coord_col}")
+            elif o_has:
+                sel_cols.append(f"o.{coord_col}")
+            elif g_has:
+                sel_cols.append(f"g.{coord_col}")
+
+        orb_want = (
+            "source_id",
+            "solution_id",
+            "parallax",
+            "parallax_error",
+            "solution_type",
+            "a_thiele_innes",
+            "a_thiele_innes_error",
+            "b_thiele_innes",
+            "b_thiele_innes_error",
+            "f_thiele_innes",
+            "f_thiele_innes_error",
+            "g_thiele_innes",
+            "g_thiele_innes_error",
+            "c_thiele_innes",
+            "h_thiele_innes",
+            "semi_major_axis",
+            "semi_major_axis_error",
+            "inclination",
+            "inclination_error",
+            "arg_periastron",
+            "arg_periastron_error",
+            "pos_ascending_node",
+            "pos_ascending_node_error",
+            "period",
+            "period_error",
+            "eccentricity",
+            "eccentricity_error",
+            "t_periastron",
+            "t_periastron_error",
+            "significance",
+            "gof",
+            "correlations",
+            "bit_index",
+            "flags",
+            "semi_amplitude_primary",
+            "semi_amplitude_primary_error",
+            "g_luminosity_ratio",
+            "rv_n_good_obs_secondary",
+        )
+        for col in orb_want:
+            if orb_schema.has_column(col):
+                sel_cols.append(f"o.{col}")
+
+        for col in ("gaia_candidate_id", "gaia_confirmed_id", "known_system", "origin", "comments"):
+            if cand_schema.has_column(col):
+                sel_cols.append(f"c.{col}")
+        if cand_schema.has_column("solution_type"):
+            sel_cols.append("c.solution_type AS cand_solution_type")
+
+        # Join strictly on source_id (NOT o.solution_type = c.solution_type, because
+        # gaia_exoplanet_candidates.solution_type is semicolon-delimited for ~700+ multi-solution rows).
+        joins = [f"JOIN {orb_tbl} AS o ON c.source_id = o.source_id"]
+        where_preds: list[str] = []
+
+        if orb_schema.has_column("solution_type"):
+            allowed_sol = ", ".join(f"'{s}'" for s in ASTROMETRIC_ORBIT_SOLUTION_TYPES)
+            where_preds.append(f"o.solution_type IN ({allowed_sol})")
+
+        if only_unclaimed:
+            if cand_schema.has_column("known_system"):
+                where_preds.append("(c.known_system IS NULL OR c.known_system = '')")
+            if cand_schema.has_column("gaia_confirmed_id"):
+                where_preds.append("(c.gaia_confirmed_id IS NULL OR c.gaia_confirmed_id = '')")
+
+        if orb_schema.has_column("a_thiele_innes") and orb_schema.has_column("semi_major_axis"):
+            where_preds.append("(o.a_thiele_innes IS NOT NULL OR o.semi_major_axis IS NOT NULL)")
+        elif orb_schema.has_column("a_thiele_innes"):
+            where_preds.append("o.a_thiele_innes IS NOT NULL")
+
+        if orb_schema.has_column("period"):
+            where_preds.append(
+                f"o.period BETWEEN {float(min_period_days)} AND {float(max_period_days)}"
+            )
+        if orb_schema.has_column("eccentricity"):
+            where_preds.append("(o.eccentricity IS NULL OR o.eccentricity < 0.95)")
+        if orb_schema.has_column("significance") and min_significance > 0.0:
+            where_preds.append(
+                f"(o.significance IS NULL OR o.significance >= {float(min_significance)})"
+            )
+
+        if edge_on_only:
+            ti_ok = all(
+                orb_schema.has_column(c)
+                for c in ("a_thiele_innes", "b_thiele_innes", "f_thiele_innes", "g_thiele_innes")
+            )
+            ti_pred = (
+                "(o.a_thiele_innes IS NOT NULL AND "
+                "ABS(o.a_thiele_innes * o.g_thiele_innes - o.b_thiele_innes * o.f_thiele_innes) "
+                "< 0.25 * (o.a_thiele_innes * o.a_thiele_innes + o.b_thiele_innes * o.b_thiele_innes "
+                "+ o.f_thiele_innes * o.f_thiele_innes + o.g_thiele_innes * o.g_thiele_innes))"
+            )
+            if orb_schema.has_column("inclination") and ti_ok:
+                where_preds.append(
+                    f"((o.inclination IS NOT NULL AND o.inclination BETWEEN 75.0 AND 105.0) "
+                    f"OR (o.inclination IS NULL AND {ti_pred}))"
+                )
+            elif orb_schema.has_column("inclination"):
+                where_preds.append("o.inclination BETWEEN 75.0 AND 105.0")
+            elif ti_ok:
+                where_preds.append(ti_pred)
+
+        if src_schema is not None:
+            # Prefer live DR4 `teff` / `logg` ahead of legacy DR3 `teff_gspphot` / `logg_gspphot`.
+            src_map = (
+                ("phot_g_mean_mag", "phot_g_mean_mag"),
+                ("parallax", "gs_parallax"),
+                ("ruwe", "ruwe"),
+                ("radial_velocity_error", "radial_velocity_error"),
+                ("rv_nb_transits", "rv_nb_transits"),
+                ("grvs_mag", "grvs_mag"),
+                ("teff", "teff"),
+                ("logg", "logg"),
+                ("teff_gspphot", "teff"),
+                ("logg_gspphot", "logg"),
+                ("rv_assumed_sb2", "rv_assumed_sb2"),
+                ("fraction_double_lined", "fraction_double_lined"),
+            )
+            src_added = any(
+                src_schema.has_column(c) for c in ("ra", "dec", "pmra", "pmdec")
+            )
+            seen_src_aliases: set[str] = set()
+            for col, alias in src_map:
+                if alias in seen_src_aliases:
+                    continue
+                if src_schema.has_column(col):
+                    sel_cols.append(f"g.{col} AS {alias}" if alias != col else f"g.{col}")
+                    seen_src_aliases.add(alias)
+                    src_added = True
+            if src_added:
+                joins.append(f"LEFT JOIN {src_tbl} AS g ON c.source_id = g.source_id")
+
+        if _has_table(mass_tbl):
+            try:
+                mass_schema = self.introspect_table_schema(mass_tbl)
+                # Actual live DR4 `gaiadr4.nss_masses` columns (plus legacy fallback names).
+                mass_want = (
+                    ("m1", "m1"),
+                    ("m1_lower", "m1_lower"),
+                    ("m1_upper", "m1_upper"),
+                    ("m2", "m2"),
+                    ("m2_lower", "m2_lower"),
+                    ("m2_upper", "m2_upper"),
+                    ("fluxratio", "fluxratio"),
+                    ("combination_method", "combination_method"),
+                    ("flag", "mass_flag"),
+                    ("exoplanet_candidate_hrd_proba", "exoplanet_candidate_hrd_proba"),
+                    ("lowmass_candidate_hrd_proba", "lowmass_candidate_hrd_proba"),
+                    ("mass_primary", "mass_primary"),
+                    ("mass_secondary", "mass_secondary"),
+                    ("mass_secondary_lower", "mass_secondary_lower"),
+                    ("mass_secondary_upper", "mass_secondary_upper"),
+                )
+                mass_added = False
+                for col, alias in mass_want:
+                    if mass_schema.has_column(col):
+                        sel_cols.append(f"m.{col} AS {alias}" if alias != col else f"m.{col}")
+                        mass_added = True
+                if mass_added:
+                    # Join strictly on source_id (nss_masses.solution_id is its own mass-solution ID
+                    # and does NOT equal nss_two_body_orbit.solution_id).
+                    joins.append(f"LEFT JOIN {mass_tbl} AS m ON c.source_id = m.source_id")
+            except Exception as exc:  # pylint: disable=broad-except
+                warnings.append(f"Schema introspection for {mass_tbl} failed: {exc}")
+
+        if _has_table(val_tbl):
+            try:
+                val_schema = self.introspect_table_schema(val_tbl)
+                # Actual live DR4 `nss_orbital_alternative_validation_criteria_k1_a0` columns (1:1 per source_id).
+                # Note: `m2_dark` is in `jupiterMass` (NOT solMass!), `m1_g_rp_eem` is in `solMass`.
+                val_want = (
+                    ("solution_type", "val_solution_type"),
+                    ("strict_sample", "strict_sample"),
+                    ("gold_sample", "gold_sample"),
+                    ("tier", "val_tier"),
+                    ("white_dwarf_candidate", "white_dwarf_candidate"),
+                    ("p_dark", "p_dark"),
+                    ("c_bright", "c_bright"),
+                    ("m2_dark", "m2_dark"),
+                    ("m1_g_rp_eem", "m1_g_rp_eem"),
+                    ("dbic_k0", "dbic_k0"),
+                    ("dbic_k1", "dbic_k1"),
+                    ("periodogram_log10fap", "periodogram_log10fap"),
+                    ("reduced_chi2_with_jitter", "reduced_chi2_with_jitter"),
+                )
+                val_added = False
+                for col, alias in val_want:
+                    if val_schema.has_column(col):
+                        sel_cols.append(f"v.{col} AS {alias}" if alias != col else f"v.{col}")
+                        val_added = True
+                if val_added:
+                    joins.append(f"LEFT JOIN {val_tbl} AS v ON c.source_id = v.source_id")
+            except Exception as exc:  # pylint: disable=broad-except
+                warnings.append(f"Schema introspection for {val_tbl} failed: {exc}")
+
+        top_clause = f"TOP {int(max_rows)} " if max_rows is not None and int(max_rows) > 0 else ""
+        where_sql = f" WHERE {' AND '.join(where_preds)}" if where_preds else ""
+        adql = (
+            f"SELECT {top_clause}{', '.join(sel_cols)} "
+            f"FROM {cand_tbl} AS c "
+            f"{' '.join(joins)}"
+            f"{where_sql}"
+        )
+        rows = self.query_adql(adql)
+
+        if filter_luminous_impostors:
+            filtered: list[dict[str, Any]] = []
+            for r in rows:
+                wd = r.get("white_dwarf_candidate")
+                if wd is True or (isinstance(wd, str) and wd.strip().lower() == "true"):
+                    continue
+                p_dark_raw = r.get("p_dark")
+                if p_dark_raw is not None:
+                    try:
+                        p_dark_val = float(p_dark_raw)
+                        if math.isfinite(p_dark_val) and p_dark_val < float(min_p_dark):
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                sb2_flag = r.get("rv_assumed_sb2")
+                if sb2_flag is True or (isinstance(sb2_flag, str) and sb2_flag.strip().lower() == "true"):
+                    continue
+                rv_sec_n = r.get("rv_n_good_obs_secondary")
+                if rv_sec_n is not None:
+                    try:
+                        if int(rv_sec_n) > 0:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                luminous_sb2 = False
+                for lum_key in ("fluxratio", "g_luminosity_ratio"):
+                    lv = r.get(lum_key)
+                    if lv is not None:
+                        try:
+                            lf = float(lv)
+                            if math.isfinite(lf) and lf > float(max_fluxratio):
+                                luminous_sb2 = True
+                                break
+                        except (TypeError, ValueError):
+                            pass
+                if luminous_sb2:
+                    continue
+                filtered.append(r)
+            rows = filtered
+
+        return rows, warnings
+
+    def fetch_vari_planetary_transit(
+        self,
+        max_gmag: float = 13.0,
+        max_rows: int = 2000,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Schema-aware query on `gaiadr4.vari_planetary_transit` joined with `gaia_source`."""
+        warnings: list[str] = []
+        avail_raw = set(self.list_dr4_tables())
+
+        def _has_table(full_name: str) -> bool:
+            short = full_name.split(".", 1)[-1]
+            return full_name in avail_raw or short in avail_raw
+
+        vt_tbl = "gaiadr4.vari_planetary_transit"
+        src_tbl = "gaiadr4.gaia_source"
+        if not _has_table(vt_tbl):
+            warnings.append(f"Table {vt_tbl} not listed in Gaia DR4 TAP schema.")
+            return [], warnings
+
+        vt_schema = self.introspect_table_schema(vt_tbl)
+        vt_cols = [f"vt.{c}" for c in vt_schema.column_names()]
+        joins: list[str] = []
+        where_preds: list[str] = []
+
+        if _has_table(src_tbl):
+            src_schema = self.introspect_table_schema(src_tbl)
+            for col in ("ra", "dec", "phot_g_mean_mag", "parallax", "ruwe", "teff", "logg"):
+                if src_schema.has_column(col) and not vt_schema.has_column(col):
+                    vt_cols.append(f"g.{col}")
+            joins.append(f"JOIN {src_tbl} AS g ON vt.source_id = g.source_id")
+            if src_schema.has_column("phot_g_mean_mag"):
+                where_preds.append(f"g.phot_g_mean_mag <= {float(max_gmag):.3f}")
+
+        where_sql = f" WHERE {' AND '.join(where_preds)}" if where_preds else ""
+        adql = (
+            f"SELECT TOP {int(max_rows)} {', '.join(vt_cols)} "
+            f"FROM {vt_tbl} AS vt "
+            f"{' '.join(joins)}"
+            f"{where_sql}"
+        )
+        rows = self.query_adql(adql)
+        return rows, warnings
 
     def list_dr4_tables(self, use_cache: bool = True) -> list[str]:
         """Discover available tables in the `gaiadr4` TAP schema."""
@@ -438,6 +1057,29 @@ class GaiaDR4Client:
         neighbors.sort(key=lambda n: n.separation_arcsec)
         return neighbors
 
+    def _record_datalink_error(self, exc: Exception) -> None:
+        """Increment consecutive DataLink transport errors and trip circuit-breaker if needed."""
+        with self._lock:
+            self._datalink_consecutive_errors += 1
+            self._datalink_last_error = str(exc)
+            if self._datalink_consecutive_errors >= self._datalink_error_threshold:
+                was_open = time.monotonic() < self._datalink_disabled_until
+                self._datalink_disabled_until = time.monotonic() + self._datalink_cooldown_sec
+                if not was_open:
+                    logging.warning(
+                        "Gaia DataLink timed out / failed %d consecutive times (%s); "
+                        "pausing DataLink lookups for %.0fs.",
+                        self._datalink_consecutive_errors,
+                        exc,
+                        self._datalink_cooldown_sec,
+                    )
+
+    def _record_datalink_success(self) -> None:
+        with self._lock:
+            self._datalink_consecutive_errors = 0
+            self._datalink_disabled_until = 0.0
+            self._datalink_last_error = None
+
     def fetch_datalink_products(
         self,
         source_id: int,
@@ -468,27 +1110,17 @@ class GaiaDR4Client:
                 )
                 resp.raise_for_status()
                 products = parse_datalink_votable(resp.text)
-        except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
-            with self._lock:
-                self._datalink_consecutive_errors += 1
-                self._datalink_last_error = str(exc)
-                if self._datalink_consecutive_errors >= self._datalink_error_threshold:
-                    was_open = time.monotonic() < self._datalink_disabled_until
-                    self._datalink_disabled_until = time.monotonic() + self._datalink_cooldown_sec
-                    if not was_open:
-                        logging.warning(
-                            "Gaia DataLink timed out / failed %d consecutive times (%s); "
-                            "pausing DataLink lookups for %.0fs.",
-                            self._datalink_consecutive_errors,
-                            exc,
-                            self._datalink_cooldown_sec,
-                        )
+        except httpx.TransportError as exc:
+            self._record_datalink_error(exc)
+            raise
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code if exc.response is not None else 0
+            if status_code in _RETRYABLE_TAP_STATUS:
+                self._record_datalink_error(exc)
             raise
 
+        self._record_datalink_success()
         with self._lock:
-            self._datalink_consecutive_errors = 0
-            self._datalink_disabled_until = 0.0
-            self._datalink_last_error = None
             self._datalink_links_cache[cache_key] = list(products)
         return list(products)
 
@@ -499,8 +1131,9 @@ class GaiaDR4Client:
         release: str = "Gaia DR4",
         ref_epoch_jyear: float = GAIA_DR4_REF_EPOCH_JYEAR,
         use_cache: bool = True,
+        max_download_retries: int = 2,
     ) -> GaiaEpochAstrometry | GaiaEpochRV | GaiaEpochPhotometry | None:
-        """Discover, download, cache, and parse a Gaia DataLink epoch product."""
+        """Discover, download (with retry + circuit-breaker), cache, and parse a Gaia DataLink epoch product."""
         safe_rel = release.lower().replace(" ", "_")
         cache_key = f"gaia_{safe_rel}_{product_type}_{source_id}"
         if use_cache and self._cache is not None:
@@ -512,6 +1145,9 @@ class GaiaDR4Client:
                     source_id=source_id,
                     ref_epoch_jyear=ref_epoch_jyear,
                 )
+
+        if self.datalink_circuit_open:
+            return None
 
         products = self.fetch_datalink_products(source_id=source_id, release=release)
         target_token = product_type.lower()
@@ -532,12 +1168,43 @@ class GaiaDR4Client:
             )
             return None
 
-        with self._semaphore:
-            resp = self._http.get(
-                matched[0].access_url, timeout=self._datalink_download_timeout_sec
-            )
-            resp.raise_for_status()
-            raw = resp.content
+        dl_retries = max(0, int(max_download_retries))
+        raw: bytes | None = None
+        last_exc: Exception | None = None
+        for attempt in range(dl_retries + 1):
+            try:
+                with self._semaphore:
+                    resp = self._http.get(
+                        matched[0].access_url, timeout=self._datalink_download_timeout_sec
+                    )
+                if resp.status_code in _RETRYABLE_TAP_STATUS:
+                    if attempt < dl_retries:
+                        if self._tap_retry_backoff_base_sec > 0.0:
+                            time.sleep(min(5.0, (self._tap_retry_backoff_base_sec ** attempt) + 0.1))
+                        continue
+                    resp.raise_for_status()
+                resp.raise_for_status()
+                raw = resp.content
+                self._record_datalink_success()
+                break
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt < dl_retries:
+                    if self._tap_retry_backoff_base_sec > 0.0:
+                        time.sleep(min(5.0, (self._tap_retry_backoff_base_sec ** attempt) + 0.1))
+                    continue
+                self._record_datalink_error(exc)
+                raise
+            except httpx.HTTPStatusError as exc:
+                last_exc = exc
+                status_code = exc.response.status_code if exc.response is not None else 0
+                if status_code in _RETRYABLE_TAP_STATUS:
+                    self._record_datalink_error(exc)
+                raise
+        if raw is None:
+            assert last_exc is not None
+            raise last_exc
+
         if self._cache is not None:
             self._cache.put_bytes(
                 cache_key,

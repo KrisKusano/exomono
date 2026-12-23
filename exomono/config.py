@@ -211,9 +211,12 @@ class VettingConfig(BaseModel):
         description="In-transit / ingress / egress gap fraction of T14 for FAIL.",
     )
     downlink_gap_days: float = Field(
-        default=1.0,
+        default=0.15,
         gt=0.0,
-        description="Minimum gap duration (days) classified as a TESS downlink/orbit gap.",
+        description=(
+            "Minimum gap duration (days) classified as a TESS downlink/orbit gap "
+            "(<= 0.18 d to catch Extended Mission 2 ~0.218 d perigee downlink gaps)."
+        ),
     )
     post_downlink_buffer_days: float = Field(
         default=1.0,

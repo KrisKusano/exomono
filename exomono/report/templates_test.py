@@ -5,7 +5,12 @@ from __future__ import annotations
 from absl.testing import absltest
 
 from exomono.report.dossier import DossierData, compute_chromaticity_predictions
-from exomono.report.templates import render_exofop_submission, render_rnaas_note
+from exomono.report.templates import (
+    render_exofop_submission,
+    render_latex_parameter_table,
+    render_rnaas_note,
+    render_tfop_metric_block,
+)
 from exomono.vet.schema import CheckResult
 
 
@@ -93,7 +98,52 @@ class TemplatesTest(absltest.TestCase):
         self.assertIn("TIC 298663873", out)
         self.assertIn("0.72", out)
         self.assertIn("0.0042", out)
+        self.assertIn(r"\begin{table}", out)
         self.assertIn(r"\end{document}", out)
+
+    def test_render_tfop_metric_block_and_latex_table(self):
+        d = self._sample_dossier()
+        tfop = render_tfop_metric_block(d)
+        self.assertIn("TFOP / LEO-Vetter Metric Block", tfop)
+        self.assertIn("Multi-Ap / Sky Ring", tfop)
+        self.assertIn("Co-Moving Centroid", tfop)
+        self.assertIn("Cross-Pipeline", tfop)
+        tex = render_latex_parameter_table(d)
+        self.assertIn(r"\begin{tabular}{lcc}", tex)
+        self.assertIn("298663873", tex)
+        self.assertIn("0.0042", tex)
+
+    def test_zero_numeric_metrics_render_not_na(self):
+        """Regression test for hygiene nit: 0.0 numeric values must render as 0.00/0.0000, not N/A."""
+        d = self._sample_dossier()
+        d.checks = [
+            CheckResult(
+                name="difference_image_centroid",
+                status="PASS",
+                score=1.0,
+                metrics={"centroid_offset_sigma": 0.0},
+                explanation="Exact center.",
+            ),
+            CheckResult(
+                name="fpp_indicative",
+                status="PASS",
+                score=1.0,
+                metrics={"fpp_p50": 0.0, "nfpp_p50": 0.0},
+                explanation="Zero FPP.",
+            ),
+            CheckResult(
+                name="gaia_blend_budget",
+                status="PASS",
+                score=1.0,
+                metrics={"n_capable_blends": 0, "dilution_factor": 1.0},
+                explanation="Clear.",
+            ),
+        ]
+        exofop = render_exofop_submission(d)
+        self.assertIn("0.00 sigma", exofop)
+        self.assertIn("0.0000", exofop)
+        tex = render_latex_parameter_table(d)
+        self.assertIn("0.0000", tex)
 
 
 if __name__ == "__main__":

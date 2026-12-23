@@ -15,7 +15,15 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from exomono import config
-from exomono.constants import R_JUP_M, R_SUN_M, RHO_SUN_CGS, TESS_PIXEL_SCALE_ARCSEC
+from exomono.constants import (
+    FLAG_DESAT,
+    FLAG_QLP_LOW_PRECISION,
+    FLAG_STRAYLIGHT,
+    R_JUP_M,
+    R_SUN_M,
+    RHO_SUN_CGS,
+    TESS_PIXEL_SCALE_ARCSEC,
+)
 from exomono.data.archives import ArchiveClient, recommended_archives_for_target
 from exomono.data.gaia_dr4 import (
     MAST_INVOKE_URL,
@@ -619,12 +627,21 @@ def gather_candidate_telemetry(
                     astro_p = prod
                 elif attr == "phot" and isinstance(prod, GaiaEpochPhotometry):
                     phot_p = prod
-            except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError) as exc:
+            except httpx.TransportError as exc:
                 reason = (
                     f"Gaia DR4 DataLink transport timeout/error ({exc}); "
                     "epoch RV/astrometry/photometry checks incomplete."
                 )
                 return rv_p, astro_p, phot_p, reason, [f"{reason} (source_id={eff_gid})"]
+            except httpx.HTTPStatusError as exc:
+                status_code = exc.response.status_code if exc.response is not None else 0
+                if status_code in (429, 502, 503, 504):
+                    reason = (
+                        f"Gaia DR4 DataLink HTTP {status_code} service error ({exc}); "
+                        "epoch RV/astrometry/photometry checks incomplete."
+                    )
+                    return rv_p, astro_p, phot_p, reason, [f"{reason} (source_id={eff_gid})"]
+                logging.debug("Gaia DataLink %s unavailable for %s: %s", ptype, eff_gid, exc)
             except Exception as exc:  # pylint: disable=broad-except
                 logging.debug("Gaia DataLink %s unavailable for %s: %s", ptype, eff_gid, exc)
         return rv_p, astro_p, phot_p, None, []
@@ -758,6 +775,7 @@ def run_vetting_gauntlet_for_candidate(
     raw_flux: Sequence[float] | np.ndarray | None = None,
     raw_time_btjd: Sequence[float] | np.ndarray | None = None,
     raw_quality: Sequence[int] | np.ndarray | None = None,
+    raw_flux_full: Sequence[float] | np.ndarray | None = None,
     reported_snr_red: float | None = None,
     extra_sectors: Sequence[tuple[Sequence[float] | np.ndarray, Sequence[float] | np.ndarray]] | None = None,
     sap_bkg: Sequence[float] | np.ndarray | None = None,
@@ -780,6 +798,10 @@ def run_vetting_gauntlet_for_candidate(
     vizier_rows_by_catalog: dict[str, list[dict[str, Any]]] | None = None,
     allow_evolved: bool = False,
     has_high_res_imaging: bool = False,
+    primary_author: str = "SPOC",
+    secondary_lc: Any | None = None,
+    crowdsap: float | None = None,
+    tess_client: TessClient | None = None,
     cfg: config.PipelineConfig | None = None,
 ) -> tuple[list[CheckResult], physics.PeriodPosteriorResult]:
     """Execute deterministic Phase 3a + Phase 3b vetting checks with full telemetry."""
@@ -797,18 +819,34 @@ def run_vetting_gauntlet_for_candidate(
         fe_arr = np.asarray(flux_err, dtype=float) if flux_err is not None else np.full_like(t_arr, 5e-4)
         q_arr = np.asarray(quality, dtype=np.int64) if quality is not None else np.zeros(t_arr.size, dtype=np.int64)
 
+    # Use unfiltered raw timestamps & quality flags for quality/pointing checks when
+    # supplied so Bit 6 Desat, Bit 12 Straylight, and QLP Bit 30 are never stripped.
+    t_qual = np.asarray(raw_time_btjd, dtype=float) if raw_time_btjd is not None else t_arr
+    if raw_quality is not None and len(raw_quality) == t_qual.size:
+        q_qual = np.asarray(raw_quality, dtype=np.int64)
+    elif len(q_arr) == t_qual.size:
+        q_qual = q_arr
+    else:
+        q_qual = np.zeros(t_qual.size, dtype=np.int64)
+
     r_sat = instrumental.check_saturated_star_guard(tmag=tmag)
     is_sat = bool(r_sat.metrics.get("is_saturated", False))
 
+    qual_flux = (
+        raw_flux_full
+        if (raw_flux_full is not None and len(raw_flux_full) == t_qual.size)
+        else (raw_flux if (raw_flux is not None and len(raw_flux) == t_qual.size) else None)
+    )
     results: list[CheckResult] = [
         instrumental.check_quality_and_pointing(
-            time_btjd=t_arr,
+            time_btjd=t_qual,
             t0_btjd=t0_btjd,
             duration_hours=duration_hours,
-            quality=q_arr,
-            sap_bkg=sap_bkg,
-            pos_corr1=pos_corr1,
-            pos_corr2=pos_corr2,
+            quality=q_qual,
+            flux=qual_flux,
+            sap_bkg=sap_bkg if (sap_bkg is not None and len(sap_bkg) == t_qual.size) else None,
+            pos_corr1=pos_corr1 if (pos_corr1 is not None and len(pos_corr1) == t_qual.size) else None,
+            pos_corr2=pos_corr2 if (pos_corr2 is not None and len(pos_corr2) == t_qual.size) else None,
             cfg=vet_cfg,
         ),
         r_sat,
@@ -893,6 +931,7 @@ def run_vetting_gauntlet_for_candidate(
 
     centroid_sigma: float | None = None
     if tpf_cube is not None and tpf_time_btjd is not None:
+        cube_arr = np.asarray(tpf_cube, dtype=float)
         prf = pixel_vet.load_tess_prf_model(
             camera=camera,
             ccd=ccd,
@@ -901,7 +940,7 @@ def run_vetting_gauntlet_for_candidate(
             sector=sector if sector > 0 else None,
         )
         r_dia = pixel_vet.compute_difference_image_centroid(
-            flux_cube=np.asarray(tpf_cube, dtype=float),
+            flux_cube=cube_arr,
             time_btjd=tpf_time_btjd,
             t0_btjd=t0_btjd,
             duration_hours=duration_hours,
@@ -915,6 +954,68 @@ def run_vetting_gauntlet_for_candidate(
         results.append(r_dia)
         cs = r_dia.metrics.get("centroid_offset_sigma")
         centroid_sigma = float(cs) if cs is not None else None
+
+        # Phase 0 automated pixel falsification gates (multi-aperture/sky-ring & co-moving drift).
+        results.append(
+            pixel_vet.check_multi_aperture_and_sky_ring(
+                flux_cube=cube_arr,
+                time_btjd=tpf_time_btjd,
+                t0_btjd=t0_btjd,
+                duration_hours=duration_hours,
+                target_col=target_col,
+                target_row=target_row,
+                quality=tpf_quality,
+                is_saturated=is_sat,
+                reported_depth_ppm=depth_ppm,
+                cfg=vet_cfg,
+            )
+        )
+        results.append(
+            pixel_vet.check_comoving_field_centroid(
+                flux_cube=cube_arr,
+                time_btjd=tpf_time_btjd,
+                t0_btjd=t0_btjd,
+                duration_hours=duration_hours,
+                target_col=target_col,
+                target_row=target_row,
+                quality=tpf_quality,
+                is_saturated=is_sat,
+                cfg=vet_cfg,
+            )
+        )
+
+    # Cross-pipeline consistency gate (SPOC vs QLP vs TGLC) for surviving candidates.
+    eff_crowdsap = crowdsap
+    if eff_crowdsap is None and secondary_lc is not None:
+        eff_crowdsap = getattr(secondary_lc, "crowdsap", None)
+    if secondary_lc is not None:
+        results.append(
+            instrumental.check_cross_pipeline_consistency(
+                t0_btjd=t0_btjd,
+                duration_hours=duration_hours,
+                primary_depth_ppm=depth_ppm,
+                primary_author=primary_author,
+                secondary_time_btjd=secondary_lc.time_btjd,
+                secondary_flux=secondary_lc.flux,
+                secondary_flux_err=secondary_lc.flux_err,
+                secondary_quality=secondary_lc.quality,
+                secondary_author=secondary_lc.author,
+                crowdsap=eff_crowdsap,
+            )
+        )
+    elif tess_client is not None and sector > 0 and aggregate_status(results) != "FAIL":
+        r_xpipe = instrumental.check_cross_pipeline_consistency(
+            t0_btjd=t0_btjd,
+            duration_hours=duration_hours,
+            primary_depth_ppm=depth_ppm,
+            primary_author=primary_author,
+            tess_client=tess_client,
+            tic_id=tic_id,
+            sector=sector,
+            crowdsap=eff_crowdsap,
+        )
+        if r_xpipe.metrics.get("secondary_available"):
+            results.append(r_xpipe)
 
     if has_photometry:
         r_morph = physics.fit_transit_morphology(
@@ -1045,11 +1146,31 @@ def run_vetting_gauntlet_for_candidate(
         )
 
     sec_snr = r_sec.metrics.get("max_secondary_snr")
-    # Do not leak an unreliable/guarded (non-FAIL) >= 3-sigma centroid offset into FPP,
-    # where >= 3.0 sigma exponentially crushes target likelihood and blows up NFPP.
+    # Do not leak an unreliable/guarded (WARN-downgraded: saturated, low diff-image SNR,
+    # or >= 3-sigma non-FAIL) centroid offset into FPP, matching Skeptic unreliable-centroid policy.
     eff_centroid_sigma = centroid_sigma
-    if eff_centroid_sigma is not None and eff_centroid_sigma >= 3.0 and r_dia.status != "FAIL":
-        eff_centroid_sigma = None
+    if eff_centroid_sigma is not None and r_dia.status != "FAIL":
+        dia_snr = r_dia.metrics.get("diff_image_snr")
+        dia_sat = bool(r_dia.metrics.get("is_saturated", False))
+        dia_pix = r_dia.metrics.get("centroid_offset_pix")
+        dia_unreliable = (
+            eff_centroid_sigma >= 3.0
+            or (
+                r_dia.status == "WARN"
+                and (
+                    dia_sat
+                    or (isinstance(dia_snr, (int, float)) and float(dia_snr) < 6.0)
+                    or (
+                        isinstance(dia_snr, (int, float))
+                        and isinstance(dia_pix, (int, float))
+                        and float(dia_pix) < 1.0
+                        and float(dia_snr) < 10.0
+                    )
+                )
+            )
+        )
+        if dia_unreliable:
+            eff_centroid_sigma = None
     results.append(
         fpp.compute_period_marginalized_fpp(
             observed_depth_ppm=depth_ppm,
@@ -1382,6 +1503,7 @@ def run_fast_prefilter_checks(
     raw_flux: Sequence[float] | np.ndarray | None = None,
     raw_time_btjd: Sequence[float] | np.ndarray | None = None,
     raw_quality: Sequence[int] | np.ndarray | None = None,
+    raw_flux_full: Sequence[float] | np.ndarray | None = None,
     reported_snr_red: float | None = None,
     extra_sectors: Sequence[tuple[Sequence[float] | np.ndarray, Sequence[float] | np.ndarray]] | None = None,
     sap_bkg: Sequence[float] | np.ndarray | None = None,
@@ -1423,10 +1545,16 @@ def run_fast_prefilter_checks(
         if (raw_flux is not None and len(raw_flux) == t_arr.size)
         else None
     )
+    qual_flux = (
+        raw_flux_full
+        if (raw_flux_full is not None and len(raw_flux_full) == t_qual.size)
+        else (raw_flux if (raw_flux is not None and len(raw_flux) == t_qual.size) else None)
+    )
     checks: list[CheckResult] = [
         instrumental.check_quality_and_pointing(
             time_btjd=t_qual,
             quality=q_qual,
+            flux=qual_flux,
             t0_btjd=t0_btjd,
             duration_hours=duration_hours,
             sap_bkg=sap_bkg if (sap_bkg is not None and len(sap_bkg) == t_qual.size) else None,
@@ -1491,3 +1619,297 @@ def run_fast_prefilter_checks(
             )
         )
     return checks, aggregate_status(checks)
+
+
+class FullChainInjectionTrial(BaseModel):
+    """Outcome of a single end-to-end synthetic transit injection trial."""
+
+    trial_id: int
+    duration_hours: float
+    depth_ppm: float
+    impact_parameter_b: float
+    injected_t0_btjd: float
+    mf_detected: bool
+    mf_snr_red: float | None = None
+    gauntlet_status: str | None = None
+    failed_guards: list[str] = Field(default_factory=list)
+
+
+class FullChainAuditReport(BaseModel):
+    """End-to-end detrend + matched_filter + vetting gauntlet recall calibration report."""
+
+    created_utc: str
+    n_injections: int
+    n_mf_detected: int
+    n_gauntlet_survived: int
+    mf_recall: float
+    end_to_end_recall: float
+    snr_gt_10_detected: int
+    snr_gt_10_survived: int
+    snr_gt_10_recall: float
+    per_guard_fail_counts: dict[str, int] = Field(default_factory=dict)
+    per_guard_fail_rates: dict[str, float] = Field(default_factory=dict)
+    trials: list[FullChainInjectionTrial] = Field(default_factory=list)
+
+
+def run_full_chain_injection_recovery(
+    lightcurves: Sequence[tuple[np.ndarray, np.ndarray]],
+    n_injections: int = 250,
+    duration_range_hours: tuple[float, float] = (3.0, 36.0),
+    depth_range_ppm: tuple[float, float] = (500.0, 5000.0),
+    min_snr: float = 6.5,
+    cfg: config.PipelineConfig | None = None,
+    seed: int = 2026,
+    extra_contexts: Sequence[dict[str, Any]] | None = None,
+) -> FullChainAuditReport:
+    """Inject synthetic Mandel-Agol transits into real TESS light curves and run the FULL chain.
+
+    Exercises `detrend_lightcurve` -> `scan_single_transits` -> `run_vetting_gauntlet_for_candidate`
+    (offline, zero-network) to measure true end-to-end recall and per-guard false-rejection rates.
+    When `extra_contexts` is provided (1:1 aligned with `lightcurves`), also exercises raw quality
+    flags, TPF pixel vetting (injecting the same transit onto the target PRF in the TPF cube),
+    and cross-pipeline consistency (injecting the transit into the secondary pipeline LC).
+    """
+    from exomono.detect import detrend as det_mod
+    from exomono.detect import matched_filter as mf_mod
+
+    cfg = cfg or config.PipelineConfig()
+    if not lightcurves:
+        raise ValueError("lightcurves must contain at least one (time_btjd, flux) pair.")
+
+    rng = np.random.default_rng(seed)
+    n_inj = max(1, int(n_injections))
+    dur_lo, dur_hi = float(duration_range_hours[0]), float(duration_range_hours[1])
+    dep_lo, dep_hi = float(depth_range_ppm[0]), float(depth_range_ppm[1])
+
+    # Pre-clean supplied light curves once so each trial selects a valid interior epoch.
+    clean_lcs: list[tuple[np.ndarray, np.ndarray, dict[str, Any]]] = []
+    for idx_lc, (t_raw, f_raw) in enumerate(lightcurves):
+        t_a = np.asarray(t_raw, dtype=float)
+        f_a = np.asarray(f_raw, dtype=float)
+        ok = np.isfinite(t_a) & np.isfinite(f_a) & (f_a > 0.0)
+        if int(np.sum(ok)) < 100:
+            continue
+        ord_i = np.argsort(t_a[ok])
+        t_c = t_a[ok][ord_i]
+        f_c = f_a[ok][ord_i]
+        med_f = float(np.median(f_c))
+        if med_f > 0.0 and float(t_c[-1] - t_c[0]) >= 5.0:
+            ctx = (
+                dict(extra_contexts[idx_lc])
+                if (extra_contexts is not None and idx_lc < len(extra_contexts))
+                else {}
+            )
+            clean_lcs.append((t_c, f_c / med_f, ctx))
+    if not clean_lcs:
+        raise ValueError("No valid light curves with >= 100 finite cadences and >= 5 d baseline.")
+
+    trials: list[FullChainInjectionTrial] = []
+    per_guard_fails: dict[str, int] = {}
+    n_mf_det = 0
+    n_survived = 0
+    n_snr10_det = 0
+    n_snr10_surv = 0
+
+    for trial_idx in range(n_inj):
+        t_lc, f_lc, ctx = clean_lcs[int(rng.integers(0, len(clean_lcs)))]
+        dur_h = float(np.exp(rng.uniform(math.log(dur_lo), math.log(dur_hi))))
+        dep_ppm = float(np.exp(rng.uniform(math.log(dep_lo), math.log(dep_hi))))
+        b_imp = float(rng.uniform(0.0, 0.65))
+        dur_d = dur_h / 24.0
+
+        # Pick an interior epoch with >= 1.5 d margin from segment edges and continuous coverage.
+        margin = max(1.5, 1.2 * dur_d)
+        lo_t = float(t_lc[0]) + margin
+        hi_t = float(t_lc[-1]) - margin
+        if hi_t <= lo_t:
+            lo_t = float(t_lc[0]) + 0.5 * dur_d
+            hi_t = float(t_lc[-1]) - 0.5 * dur_d
+
+        raw_t_ctx = ctx.get("raw_time_btjd")
+        raw_q_ctx = ctx.get("raw_quality")
+        desat_times = np.array([], dtype=float)
+        stray_times = np.array([], dtype=float)
+        if raw_t_ctx is not None and raw_q_ctx is not None and len(raw_t_ctx) == len(raw_q_ctx):
+            rt_a = np.asarray(raw_t_ctx, dtype=float)
+            rq_a = np.asarray(raw_q_ctx, dtype=np.int64)
+            fin_rt = np.isfinite(rt_a)
+            desat_times = rt_a[fin_rt & ((rq_a & FLAG_DESAT) != 0)]
+            stray_times = rt_a[fin_rt & ((rq_a & (FLAG_STRAYLIGHT | FLAG_QLP_LOW_PRECISION)) != 0)]
+
+        t0_inj = float(rng.uniform(lo_t, hi_t))
+        for _ in range(30):
+            cand_t0 = float(rng.uniform(lo_t, hi_t))
+            in_pts = t_lc[np.abs(t_lc - cand_t0) <= 0.5 * dur_d]
+            if in_pts.size < 6 or (in_pts.size >= 2 and float(np.max(np.diff(in_pts))) >= 0.10):
+                continue
+            # Also require clean margins around cand_t0 (avoiding mid-sector downlink gaps & Bit 6 desat).
+            wing_pts = t_lc[np.abs(t_lc - cand_t0) <= 0.5 * dur_d + 0.35]
+            if wing_pts.size >= 2 and float(np.max(np.diff(wing_pts))) >= 0.15:
+                continue
+            if desat_times.size > 0 and bool(
+                np.any(np.abs(desat_times - cand_t0) <= 0.5 * dur_d + 0.15)
+            ):
+                continue
+            if stray_times.size > 0:
+                n_stray_in = int(np.sum(np.abs(stray_times - cand_t0) <= 0.5 * dur_d))
+                if n_stray_in >= max(1, int(0.4 * in_pts.size)):
+                    continue
+            t0_inj = cand_t0
+            break
+
+        # Inject a physical quadratic limb-darkened Mandel-Agol transit.
+        k_inj = math.sqrt(dep_ppm * 1e-6)
+        half_chord = math.sqrt(max((1.0 + k_inj) ** 2 - b_imp ** 2, 1e-6))
+
+        def _transit_model_on(t_eval: np.ndarray) -> np.ndarray:
+            x_sky = half_chord * ((t_eval - t0_inj) / (0.5 * dur_d))
+            z_grid = np.hypot(x_sky, b_imp)
+            return physics.mandel_agol_quad_flux(z_grid, k=k_inj, u1=0.35, u2=0.25)
+
+        model_f = _transit_model_on(t_lc)
+        f_inj = f_lc * model_f
+
+        det = det_mod.detrend_lightcurve(t_lc, f_inj, cfg=cfg.detrend)
+        hits = mf_mod.scan_single_transits(
+            time_btjd=det.time_btjd,
+            detrended_flux=det.detrended_flux,
+            cfg=cfg.matched_filter,
+            tic_id=900000 + trial_idx,
+            sector=1,
+            min_snr=min_snr,
+            search_window_btjd=(t0_inj - max(1.0, dur_d), t0_inj + max(1.0, dur_d)),
+        )
+        tol_d = max(0.5 * dur_d, 0.25)
+        matched = [h for h in hits if abs(h.t0_btjd - t0_inj) <= tol_d]
+        if not matched:
+            trials.append(
+                FullChainInjectionTrial(
+                    trial_id=trial_idx,
+                    duration_hours=dur_h,
+                    depth_ppm=dep_ppm,
+                    impact_parameter_b=b_imp,
+                    injected_t0_btjd=t0_inj,
+                    mf_detected=False,
+                )
+            )
+            continue
+
+        best_h = max(matched, key=lambda h: h.snr_red)
+        n_mf_det += 1
+        is_snr10 = float(best_h.snr_red) >= 10.0
+        if is_snr10:
+            n_snr10_det += 1
+
+        df_p2p = np.diff(det.detrended_flux)
+        sig_est = (
+            1.4826 * float(np.median(np.abs(df_p2p - np.median(df_p2p)))) / math.sqrt(2.0)
+            if df_p2p.size >= 4
+            else 5e-4
+        )
+        fe_est = np.full_like(det.time_btjd, max(sig_est, 1e-5))
+
+        # Optional TPF injection onto the target PRF so DIA & multi-aperture/co-moving checks execute.
+        tpf_cube_inj = None
+        tpf_t = ctx.get("tpf_time_btjd")
+        tpf_q = ctx.get("tpf_quality")
+        t_col = float(ctx.get("target_col", 5.0))
+        t_row = float(ctx.get("target_row", 5.0))
+        if ctx.get("tpf_cube") is not None and tpf_t is not None:
+            base_cube = np.asarray(ctx["tpf_cube"], dtype=float)
+            tpf_t_arr = np.asarray(tpf_t, dtype=float)
+            if base_cube.ndim == 3 and base_cube.shape[0] == tpf_t_arr.size:
+                n_r, n_c = base_cube.shape[1], base_cube.shape[2]
+                cc, rr = np.meshgrid(np.arange(n_c, dtype=float), np.arange(n_r, dtype=float))
+                prf = pixel_vet.GaussianPrfModel()
+                prf_stamp = prf.evaluate(cc, rr, t_col, t_row)
+                c0, r0 = int(np.clip(round(t_col), 0, n_c - 1)), int(np.clip(round(t_row), 0, n_r - 1))
+                med_cube = np.nanmedian(base_cube, axis=0)
+                sky_lvl = float(np.nanpercentile(med_cube, 20.0)) if np.any(np.isfinite(med_cube)) else 0.0
+                ap3 = med_cube[max(0, r0 - 1):min(n_r, r0 + 2), max(0, c0 - 1):min(n_c, c0 + 2)] - sky_lvl
+                star_flux = float(np.nansum(np.maximum(ap3, 0.0)))
+                mod_tpf = _transit_model_on(tpf_t_arr)
+                delta_tpf = (1.0 - mod_tpf)[:, None, None] * (star_flux * prf_stamp[None, :, :])
+                tpf_cube_inj = base_cube - delta_tpf
+
+        # Optional secondary pipeline LC injection for cross-pipeline consistency coverage.
+        sec_lc_inj = None
+        raw_sec_lc = ctx.get("secondary_lc")
+        if raw_sec_lc is not None:
+            st = np.asarray(raw_sec_lc.time_btjd, dtype=float)
+            sf = np.asarray(raw_sec_lc.flux, dtype=float)
+            mod_sec = _transit_model_on(st)
+            sec_lc_inj = raw_sec_lc.model_copy(update={"flux": (sf * mod_sec).tolist()})
+
+        checks, _post = run_vetting_gauntlet_for_candidate(
+            tic_id=900000 + trial_idx,
+            t0_btjd=best_h.t0_btjd,
+            duration_hours=best_h.duration_hours,
+            depth_ppm=best_h.depth_ppm,
+            sector=1,
+            tmag=float(ctx.get("tmag", 10.0)),
+            host_radius_rsun=float(ctx.get("host_radius_rsun", 1.0)),
+            host_mass_msun=float(ctx.get("host_mass_msun", 1.0)),
+            host_logg=float(ctx.get("host_logg", 4.44)),
+            host_teff_k=float(ctx.get("host_teff_k", 5778.0)),
+            rho_star_cgs=float(ctx.get("rho_star_cgs", RHO_SUN_CGS)),
+            time_btjd=det.time_btjd,
+            flux=det.detrended_flux,
+            flux_err=fe_est,
+            raw_flux=det.raw_flux,
+            raw_time_btjd=ctx.get("raw_time_btjd", t_lc),
+            raw_quality=ctx.get("raw_quality"),
+            raw_flux_full=ctx.get("raw_flux"),
+            reported_snr_red=best_h.snr_red,
+            tpf_cube=tpf_cube_inj,
+            tpf_time_btjd=tpf_t if tpf_cube_inj is not None else None,
+            tpf_quality=tpf_q if tpf_cube_inj is not None else None,
+            target_col=t_col,
+            target_row=t_row,
+            primary_author=str(ctx.get("primary_author", "SPOC")),
+            secondary_lc=sec_lc_inj,
+            crowdsap=ctx.get("crowdsap"),
+            gaia_neighbors=[],
+            vizier_rows_by_catalog={},
+            cfg=cfg,
+        )
+        agg = aggregate_status(checks)
+        failed = [c.name for c in checks if c.status == "FAIL"]
+        for gname in failed:
+            per_guard_fails[gname] = per_guard_fails.get(gname, 0) + 1
+        if agg != "FAIL":
+            n_survived += 1
+            if is_snr10:
+                n_snr10_surv += 1
+
+        trials.append(
+            FullChainInjectionTrial(
+                trial_id=trial_idx,
+                duration_hours=dur_h,
+                depth_ppm=dep_ppm,
+                impact_parameter_b=b_imp,
+                injected_t0_btjd=t0_inj,
+                mf_detected=True,
+                mf_snr_red=float(best_h.snr_red),
+                gauntlet_status=agg,
+                failed_guards=failed,
+            )
+        )
+
+    per_guard_rates = {
+        k: float(v / max(n_mf_det, 1)) for k, v in sorted(per_guard_fails.items())
+    }
+    return FullChainAuditReport(
+        created_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        n_injections=n_inj,
+        n_mf_detected=n_mf_det,
+        n_gauntlet_survived=n_survived,
+        mf_recall=float(n_mf_det / n_inj),
+        end_to_end_recall=float(n_survived / n_inj),
+        snr_gt_10_detected=n_snr10_det,
+        snr_gt_10_survived=n_snr10_surv,
+        snr_gt_10_recall=float(n_snr10_surv / max(n_snr10_det, 1)),
+        per_guard_fail_counts=dict(sorted(per_guard_fails.items())),
+        per_guard_fail_rates=per_guard_rates,
+        trials=trials,
+    )

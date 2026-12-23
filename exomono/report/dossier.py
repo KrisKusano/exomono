@@ -94,6 +94,7 @@ class DossierData(BaseModel):
 
     chromaticity: list[ChromaticityPrediction] = Field(default_factory=list)
     archival_summary: str = ""
+    gaia_orbit_summary: dict[str, Any] = Field(default_factory=dict)
     caveats: list[str] = Field(default_factory=list)
     four_panel_png_path: str | None = None
 
@@ -769,6 +770,11 @@ def build_candidate_dossier(
         "| Check Name | Status | Score | Metrics (`metrics.<check_name>.<key>`) | Explanation |",
         "| :--- | :--- | ---: | :--- | :--- |",
     ]
+    if enriched.gaia_orbit_summary:
+        orb_str = ", ".join(f"`{k}={v}`" for k, v in enriched.gaia_orbit_summary.items() if v is not None)
+        if orb_str:
+            md_lines.insert(4, f"- **Gaia DR4 Orbit Metadata:** {orb_str}")
+
     for chk in enriched.checks:
         m_str = "; ".join(f"`metrics.{chk.name}.{k}={v}`" for k, v in chk.metrics.items())
         md_lines.append(
