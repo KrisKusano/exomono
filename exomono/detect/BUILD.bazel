@@ -12,6 +12,7 @@ py_library(
     srcs = ["astrometry_predict.py"],
     deps = [
         ":init",
+        "//exomono:constants",
         "//exomono/data:gaia_dr4",
         "@pypi//numpy",
         "@pypi//pydantic",

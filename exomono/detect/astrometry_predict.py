@@ -29,6 +29,7 @@ from typing import Literal
 import numpy as np
 from pydantic import BaseModel, Field
 
+from exomono.constants import M_JUP_KG, M_SUN_KG as _M_SUN_KG_CONST
 from exomono.data import gaia_dr4
 
 # Physical constants (SI, IAU 2015 nominal solar values).
@@ -70,6 +71,17 @@ class GaiaAstrometricOrbit(BaseModel):
     # Optional radial Thiele-Innes constants (C, H) from combined astro-RV fits.
     c_thiele_au: float | None = None
     h_thiele_au: float | None = None
+    # Optional Campbell elements & uncertainties [a0_mas, inc_deg, omega_deg, Omega_deg, P_d, e, Tp_d]
+    # used directly for MC sampling when Thiele-Innes (A, B, F, G) are NULL in Gaia DR4.
+    semi_major_axis_mas: float | None = None
+    inclination_deg: float | None = None
+    arg_periastron_deg: float | None = None
+    pos_ascending_node_deg: float | None = None
+    campbell_errors: list[float] | None = None
+    campbell_covariance_7x7: list[list[float]] | None = None
+    # True when RV breaks the 180-deg (omega, Omega) <-> (omega+pi, Omega+pi) degeneracy
+    # (e.g., AstroSpectroSB1 with populated semi_amplitude_primary + arg_periastron, or C & H).
+    conjunction_resolved: bool = False
     # Keplerian timing & shape.
     period_days: float = Field(gt=0.0)
     eccentricity: float = Field(ge=0.0, lt=1.0)
@@ -84,9 +96,16 @@ class GaiaAstrometricOrbit(BaseModel):
     host_mass_msun: float = Field(default=1.0, gt=0.05)
     host_radius_rsun: float = Field(default=1.0, gt=0.05)
     assumed_radius_ratio_k: float = Field(default=0.1, gt=0.0, lt=0.5)
-    # Gaia quality diagnostics.
+    # Gaia quality diagnostics & Track 1 companion-mass metadata.
     significance: float | None = None
     goodness_of_fit: float | None = None
+    parallax_mas: float | None = None
+    phot_g_mean_mag: float | None = None
+    ruwe: float | None = None
+    gaia_candidate_id: str | None = None
+    companion_mass_mjup: float | None = None
+    nss_mass_secondary_mjup: float | None = None
+    mass_tier: Literal["tier1_planet", "tier2_brown_dwarf", "stellar", "unknown"] = "unknown"
 
 
 class ConjunctionWindow(BaseModel):
@@ -111,7 +130,9 @@ class ModeAPrediction(BaseModel):
     tic_id: int | None = None
     ra_deg: float
     dec_deg: float
+    solution_type: str = "Orbital"
     period_days: float
+    period_error_days: float = 0.0
     eccentricity: float
     inclination_deg_median: float
     inclination_deg_err: float
@@ -121,6 +142,10 @@ class ModeAPrediction(BaseModel):
     n_transiting_draws: int
     windows: list[ConjunctionWindow] = Field(default_factory=list)
     priority_score: float = 0.0
+    tess_coverage_prob: float = 0.0
+    companion_mass_mjup: float | None = None
+    mass_tier: Literal["tier1_planet", "tier2_brown_dwarf", "stellar", "unknown"] = "unknown"
+    gaia_candidate_id: str | None = None
     caveat: str = SB2_IMPOSTOR_CAVEAT
 
 
@@ -132,6 +157,7 @@ class AccelerationCandidate(BaseModel):
     ra_deg: float
     dec_deg: float
     tmag: float | None = None
+    ruwe: float | None = None
     accel_significance: float = Field(ge=0.0)
     hgca_chi2: float | None = None
     n_tess_sectors: int = 0
@@ -296,84 +322,174 @@ def predict_transit_windows(
     window_start_btjd: float = TESS_START_BTJD,
     window_end_btjd: float = TESS_EXTENDED_END_BTJD,
     seed: int = 42,
+    tess_sector_intervals: list[tuple[float, float]] | None = None,
 ) -> ModeAPrediction:
     """Run vectorized Mode A Monte Carlo prediction for a Gaia DR4 astrometric orbit.
 
-    Predicts both CONJ_A (nu = pi/2 - omega_star) and CONJ_B (nu = 3*pi/2 - omega_star)
-    when (C, H) are absent, or only the resolved inferior conjunction when (C, H) are
-    provided. Conjunction epochs are conditioned on transiting draws (|b| < 1 + k).
+    Supports both Thiele-Innes `(A, B, F, G, P, e, T_p)` sampling and direct Campbell
+    `(a0, i, omega, Omega, P, e, T_p)` uncertainty propagation when `a/b/f/g_thiele_innes`
+    are NULL in live Gaia DR4 rows. Predicts both CONJ_A (`nu = pi/2 - omega_star`) and
+    CONJ_B (`nu = 3*pi/2 - omega_star`) for astrometry-only orbits, or only
+    `INFERIOR_RESOLVED` when RV breaks the 180-deg degeneracy (`C, H` or `AstroSpectroSB1`).
     """
     rng = np.random.default_rng(seed)
-    means = np.array(
-        [
-            orbit.a_thiele_mas,
-            orbit.b_thiele_mas,
-            orbit.f_thiele_mas,
-            orbit.g_thiele_mas,
-            orbit.period_days,
-            orbit.eccentricity,
-            orbit.t_periastron_tcb_days,
-        ],
-        dtype=float,
+
+    use_campbell = (
+        orbit.semi_major_axis_mas is not None
+        and orbit.inclination_deg is not None
+        and orbit.arg_periastron_deg is not None
+        and orbit.pos_ascending_node_deg is not None
+        and (orbit.campbell_errors is not None or orbit.campbell_covariance_7x7 is not None)
+    )
+    resolved_branch = bool(
+        orbit.conjunction_resolved
+        or (orbit.c_thiele_au is not None and orbit.h_thiele_au is not None)
     )
 
-    if orbit.covariance_7x7 is not None:
-        cov = np.asarray(orbit.covariance_7x7, dtype=float)
-    else:
-        errs = np.asarray(orbit.param_errors, dtype=float)
-        cov = np.diag(errs**2)
-
-    if np.all(cov == 0.0):
-        draws = np.broadcast_to(means, (n_samples, 7)).copy()
-    else:
-        # Reject unphysical (P <= 0, e < 0, e >= 1) draws rather than clipping
-        # mass onto e = 0.
-        draws = rng.multivariate_normal(means, cov, size=n_samples)
-        valid = (draws[:, 4] > 0.0) & (draws[:, 5] >= 0.0) & (draws[:, 5] < 1.0)
-        if not np.all(valid):
-            kept = [draws[valid]]
-            total_kept = int(np.sum(valid))
-            for _ in range(5):
-                if total_kept >= n_samples:
-                    break
-                extra = rng.multivariate_normal(means, cov, size=n_samples)
-                ev = (extra[:, 4] > 0.0) & (extra[:, 5] >= 0.0) & (extra[:, 5] < 1.0)
-                kept.append(extra[ev])
-                total_kept += int(np.sum(ev))
-            if total_kept > 0:
-                draws = np.concatenate(kept, axis=0)[:n_samples]
-            else:
-                draws[:, 4] = np.maximum(draws[:, 4], 1.0)
-                draws[:, 5] = np.clip(draws[:, 5], 0.0, 0.99)
-
-    n_eff = int(draws.shape[0])
-    A_s, B_s, F_s, G_s = draws[:, 0], draws[:, 1], draws[:, 2], draws[:, 3]
-    P_s = draws[:, 4]
-    e_s = draws[:, 5]
-    Tp_tcb_s = draws[:, 6]
-
-    resolved_branch = orbit.c_thiele_au is not None and orbit.h_thiele_au is not None
-    _a0_s, inc_s, omega_s, _big_O_s = thiele_innes_to_campbell(
-        A_s,
-        B_s,
-        F_s,
-        G_s,
-        C=orbit.c_thiele_au if resolved_branch else None,
-        H=orbit.h_thiele_au if resolved_branch else None,
-    )
-
-    # For astrometry-only orbits, align every MC draw's (omega, Omega) vs
-    # (omega + pi, Omega + pi) branch to the nominal canonical omega_0 so draws
-    # near omega = 0 or pi do not swap CONJ_A <-> CONJ_B mid-ensemble.
-    if not resolved_branch:
-        _, _, omega_0, _ = thiele_innes_to_campbell(
-            orbit.a_thiele_mas,
-            orbit.b_thiele_mas,
-            orbit.f_thiele_mas,
-            orbit.g_thiele_mas,
+    if use_campbell:
+        assert orbit.semi_major_axis_mas is not None
+        assert orbit.inclination_deg is not None
+        assert orbit.arg_periastron_deg is not None
+        assert orbit.pos_ascending_node_deg is not None
+        means = np.array(
+            [
+                float(orbit.semi_major_axis_mas),
+                float(orbit.inclination_deg),
+                float(orbit.arg_periastron_deg),
+                float(orbit.pos_ascending_node_deg),
+                float(orbit.period_days),
+                float(orbit.eccentricity),
+                float(orbit.t_periastron_tcb_days),
+            ],
+            dtype=float,
         )
-        flip_branch = np.cos(omega_s - float(omega_0)) < 0.0
-        omega_s = np.where(flip_branch, np.mod(omega_s + np.pi, 2.0 * np.pi), omega_s)
+        if orbit.campbell_covariance_7x7 is not None:
+            cov = np.asarray(orbit.campbell_covariance_7x7, dtype=float)
+            period_err_days = float(math.sqrt(max(float(cov[4, 4]), 0.0)))
+        else:
+            c_errs = np.asarray(orbit.campbell_errors, dtype=float)
+            cov = np.diag(c_errs**2)
+            period_err_days = float(abs(c_errs[4])) if c_errs.size > 4 else 0.0
+
+        if np.all(cov == 0.0):
+            draws = np.broadcast_to(means, (n_samples, 7)).copy()
+        else:
+            draws = rng.multivariate_normal(means, cov, size=n_samples)
+            valid = (
+                (draws[:, 0] > 0.0)
+                & (draws[:, 4] > 0.0)
+                & (draws[:, 5] >= 0.0)
+                & (draws[:, 5] < 1.0)
+            )
+            if not np.all(valid):
+                kept = [draws[valid]]
+                total_kept = int(np.sum(valid))
+                for _ in range(5):
+                    if total_kept >= n_samples:
+                        break
+                    extra = rng.multivariate_normal(means, cov, size=n_samples)
+                    ev = (
+                        (extra[:, 0] > 0.0)
+                        & (extra[:, 4] > 0.0)
+                        & (extra[:, 5] >= 0.0)
+                        & (extra[:, 5] < 1.0)
+                    )
+                    kept.append(extra[ev])
+                    total_kept += int(np.sum(ev))
+                if total_kept > 0:
+                    draws = np.concatenate(kept, axis=0)[:n_samples]
+                else:
+                    draws[:, 0] = np.maximum(draws[:, 0], 1e-6)
+                    draws[:, 4] = np.maximum(draws[:, 4], 1.0)
+                    draws[:, 5] = np.clip(draws[:, 5], 0.0, 0.99)
+
+        n_eff = int(draws.shape[0])
+        inc_deg_s = np.mod(draws[:, 1], 360.0)
+        inc_deg_s = np.where(inc_deg_s > 180.0, 360.0 - inc_deg_s, inc_deg_s)
+        inc_s = np.radians(inc_deg_s)
+        omega_s = np.mod(np.radians(draws[:, 2]), 2.0 * np.pi)
+        P_s = draws[:, 4]
+        e_s = draws[:, 5]
+        Tp_tcb_s = draws[:, 6]
+    else:
+        means = np.array(
+            [
+                orbit.a_thiele_mas,
+                orbit.b_thiele_mas,
+                orbit.f_thiele_mas,
+                orbit.g_thiele_mas,
+                orbit.period_days,
+                orbit.eccentricity,
+                orbit.t_periastron_tcb_days,
+            ],
+            dtype=float,
+        )
+
+        if orbit.covariance_7x7 is not None:
+            cov = np.asarray(orbit.covariance_7x7, dtype=float)
+            period_err_days = float(math.sqrt(max(float(cov[4, 4]), 0.0)))
+        else:
+            errs = np.asarray(orbit.param_errors, dtype=float)
+            cov = np.diag(errs**2)
+            period_err_days = float(abs(errs[4])) if errs.size > 4 else 0.0
+
+        if np.all(cov == 0.0):
+            draws = np.broadcast_to(means, (n_samples, 7)).copy()
+        else:
+            # Reject unphysical (P <= 0, e < 0, e >= 1) draws rather than clipping
+            # mass onto e = 0.
+            draws = rng.multivariate_normal(means, cov, size=n_samples)
+            valid = (draws[:, 4] > 0.0) & (draws[:, 5] >= 0.0) & (draws[:, 5] < 1.0)
+            if not np.all(valid):
+                kept = [draws[valid]]
+                total_kept = int(np.sum(valid))
+                for _ in range(5):
+                    if total_kept >= n_samples:
+                        break
+                    extra = rng.multivariate_normal(means, cov, size=n_samples)
+                    ev = (extra[:, 4] > 0.0) & (extra[:, 5] >= 0.0) & (extra[:, 5] < 1.0)
+                    kept.append(extra[ev])
+                    total_kept += int(np.sum(ev))
+                if total_kept > 0:
+                    draws = np.concatenate(kept, axis=0)[:n_samples]
+                else:
+                    draws[:, 4] = np.maximum(draws[:, 4], 1.0)
+                    draws[:, 5] = np.clip(draws[:, 5], 0.0, 0.99)
+
+        n_eff = int(draws.shape[0])
+        A_s, B_s, F_s, G_s = draws[:, 0], draws[:, 1], draws[:, 2], draws[:, 3]
+        P_s = draws[:, 4]
+        e_s = draws[:, 5]
+        Tp_tcb_s = draws[:, 6]
+
+        c_hint = orbit.c_thiele_au
+        h_hint = orbit.h_thiele_au
+        if resolved_branch and (c_hint is None or h_hint is None) and orbit.arg_periastron_deg is not None:
+            w_rad = math.radians(float(orbit.arg_periastron_deg))
+            c_hint = math.sin(w_rad)
+            h_hint = math.cos(w_rad)
+
+        _a0_s, inc_s, omega_s, _big_O_s = thiele_innes_to_campbell(
+            A_s,
+            B_s,
+            F_s,
+            G_s,
+            C=c_hint if resolved_branch else None,
+            H=h_hint if resolved_branch else None,
+        )
+
+        # For astrometry-only orbits, align every MC draw's (omega, Omega) vs
+        # (omega + pi, Omega + pi) branch to the nominal canonical omega_0 so draws
+        # near omega = 0 or pi do not swap CONJ_A <-> CONJ_B mid-ensemble.
+        if not resolved_branch:
+            _, _, omega_0, _ = thiele_innes_to_campbell(
+                orbit.a_thiele_mas,
+                orbit.b_thiele_mas,
+                orbit.f_thiele_mas,
+                orbit.g_thiele_mas,
+            )
+            flip_branch = np.cos(omega_s - float(omega_0)) < 0.0
+            omega_s = np.where(flip_branch, np.mod(omega_s + np.pi, 2.0 * np.pi), omega_s)
 
     # Convert reference T_p from Gaia TCB to TESS BTJD (linear offset valid over orbit).
     tp_btjd_ref = gaia_dr4.gaia_tcb_days_to_btjd(
@@ -397,11 +513,18 @@ def predict_transit_windows(
             ("CONJ_B", 1.5 * np.pi - omega_s, -np.sin(omega_s)),
         ]
 
-    # Compute posterior transit probability from the primary conjunction geometry
-    # (for astrometry-only orbits, exactly one of CONJ_A/CONJ_B is inferior, so
-    # we average the two branch transit probabilities as the marginal P_tr,post).
+    # Pre-merge TESS sector intervals if provided for exact MC-draw-consistent coverage.
+    merged_tess: list[tuple[float, float]] = []
+    if tess_sector_intervals:
+        for lo, hi in sorted((float(a), float(b)) for a, b in tess_sector_intervals if b > a):
+            if merged_tess and lo <= merged_tess[-1][1] + 1e-6:
+                merged_tess[-1] = (merged_tess[-1][0], max(merged_tess[-1][1], hi))
+            else:
+                merged_tess.append((lo, hi))
+
     branch_probs: list[float] = []
     branch_transiting_counts: list[int] = []
+    branch_mc_covs: list[tuple[float, float]] = []
     windows: list[ConjunctionWindow] = []
 
     for label, nu_conj_s, sin_w_conj_s in branches:
@@ -422,8 +545,6 @@ def predict_transit_windows(
         use_mask = tr_mask if not low_draws else np.ones(n_eff, dtype=bool)
 
         M_conj_raw = true_anomaly_to_mean_anomaly(nu_conj_s[use_mask], e_s[use_mask])
-        # Unwrap M continuously around the circular mean so conjunctions near
-        # periastron (M ~ 0 / 2*pi) do not split across the branch cut by P.
         M_ref = float(
             np.mod(
                 np.arctan2(np.mean(np.sin(M_conj_raw)), np.mean(np.cos(M_conj_raw))),
@@ -432,15 +553,14 @@ def predict_transit_windows(
         )
         dM = ((M_conj_raw - M_ref + np.pi) % (2.0 * np.pi)) - np.pi
         M_unwrapped = M_ref + dM
-        t0_base_s = tp_btjd_s[use_mask] + (M_unwrapped / (2.0 * np.pi)) * P_s[use_mask]
+        p_use = P_s[use_mask]
+        t0_base_s = tp_btjd_s[use_mask] + (M_unwrapped / (2.0 * np.pi)) * p_use
 
-        # When low_draws is True, evaluate central-transit duration (b = 0)
-        # instead of clamping non-transiting draws to a grazing edge.
         b_for_dur = (
             np.zeros_like(b_abs_s[use_mask]) if low_draws else b_abs_s[use_mask]
         )
         dur_hr_s = _transit_duration_hours(
-            P_s[use_mask],
+            p_use,
             a_rs_s[use_mask],
             inc_s[use_mask],
             b_for_dur,
@@ -451,12 +571,17 @@ def predict_transit_windows(
 
         # Enumerate integer orbit cycles n falling inside [window_start_btjd, window_end_btjd].
         t0_med = float(np.median(t0_base_s))
-        p_med = float(np.median(P_s[use_mask]))
+        p_med = float(np.median(p_use))
         n_min = math.floor((window_start_btjd - t0_med) / p_med) - 1
         n_max = math.ceil((window_end_btjd - t0_med) / p_med) + 1
 
+        draw_covered = np.zeros(t0_base_s.size, dtype=bool) if merged_tess else None
+
         for cycle in range(n_min, n_max + 1):
-            t_cycle_s = t0_base_s + cycle * P_s[use_mask]
+            t_cycle_s = t0_base_s + cycle * p_use
+            if draw_covered is not None:
+                for s_lo, s_hi in merged_tess:
+                    draw_covered |= (t_cycle_s >= s_lo) & (t_cycle_s <= s_hi)
             t_med = float(np.median(t_cycle_s))
             if not (window_start_btjd <= t_med <= window_end_btjd):
                 continue
@@ -477,12 +602,22 @@ def predict_transit_windows(
                     low_transit_draw_count=low_draws,
                 )
             )
+        if draw_covered is not None:
+            branch_mc_covs.append((float(np.mean(draw_covered)), branch_prob))
 
     p_tr_post = float(np.mean(branch_probs))
     p_tr_err = float(math.sqrt(max(0.0, p_tr_post * (1.0 - p_tr_post) / n_eff)))
     inc_deg = np.degrees(inc_s)
     inc_med = float(np.median(inc_deg))
     inc_err = float(0.5 * (np.percentile(inc_deg, 84.13) - np.percentile(inc_deg, 15.87)))
+
+    tess_cov_prob = 0.0
+    if branch_mc_covs:
+        total_w = sum(w for _, w in branch_mc_covs)
+        if total_w > 0.0:
+            tess_cov_prob = float(np.clip(sum(c * w for c, w in branch_mc_covs) / total_w, 0.0, 1.0))
+        else:
+            tess_cov_prob = float(np.mean([c for c, _ in branch_mc_covs]))
 
     # Sort windows: prioritize Gaia-baseline interpolations (TESS Years 1-2), then tightest sigma_T.
     windows.sort(key=lambda w: (not w.inside_gaia_baseline, not w.in_tess_years12, w.t_conj_err_days))
@@ -497,7 +632,9 @@ def predict_transit_windows(
         tic_id=orbit.tic_id,
         ra_deg=orbit.ra_deg,
         dec_deg=orbit.dec_deg,
+        solution_type=orbit.solution_type,
         period_days=orbit.period_days,
+        period_error_days=period_err_days,
         eccentricity=orbit.eccentricity,
         inclination_deg_median=inc_med,
         inclination_deg_err=inc_err,
@@ -507,27 +644,154 @@ def predict_transit_windows(
         n_transiting_draws=int(round(float(np.mean(branch_transiting_counts)))),
         windows=windows,
         priority_score=float(priority),
+        tess_coverage_prob=tess_cov_prob,
+        companion_mass_mjup=orbit.companion_mass_mjup,
+        mass_tier=orbit.mass_tier,
+        gaia_candidate_id=orbit.gaia_candidate_id,
     )
+
+
+def estimate_astrometric_companion_mass_mjup(
+    a0_mas: float | None,
+    parallax_mas: float | None,
+    period_days: float,
+    host_mass_msun: float = 1.0,
+    nss_mass_secondary_msun: float | None = None,
+    val_m2_dark_mjup: float | None = None,
+) -> tuple[float | None, float | None]:
+    """Compute dark-companion mass M_c (M_Jup) from `(a0, parallax, P, M_star)` and cross-check `nss_masses` / `m2_dark`.
+
+    Unit conventions (verified against live ESA Gaia DR4 schemas):
+    - `nss_mass_secondary_msun` (`gaiadr4.nss_masses.m2`): **`solMass`** (converted to `jupiterMass`).
+    - `val_m2_dark_mjup` (`gaiadr4.nss_orbital_alternative_validation_criteria_k1_a0.m2_dark`):
+      already in **`jupiterMass`** (MUST NOT be multiplied by `M_SUN_KG / M_JUP_KG`!).
+    """
+    mjup_per_msun = _M_SUN_KG_CONST / M_JUP_KG
+    nss_mj: float | None = None
+    if (
+        nss_mass_secondary_msun is not None
+        and math.isfinite(float(nss_mass_secondary_msun))
+        and float(nss_mass_secondary_msun) > 0.0
+    ):
+        nss_mj = float(nss_mass_secondary_msun) * mjup_per_msun
+
+    val_mj: float | None = None
+    if (
+        val_m2_dark_mjup is not None
+        and math.isfinite(float(val_m2_dark_mjup))
+        and float(val_m2_dark_mjup) > 0.0
+    ):
+        val_mj = float(val_m2_dark_mjup)
+
+    dark_mj: float | None = None
+    if (
+        a0_mas is not None
+        and parallax_mas is not None
+        and math.isfinite(float(a0_mas))
+        and math.isfinite(float(parallax_mas))
+        and float(a0_mas) > 0.0
+        and float(parallax_mas) > 0.0
+        and period_days > 0.0
+        and host_mass_msun > 0.0
+    ):
+        a0_au = float(a0_mas) / float(parallax_mas)
+        p_yr = float(period_days) / 365.25
+        f_m = (a0_au ** 3) / (p_yr ** 2)  # solar masses
+        m_star = float(host_mass_msun)
+
+        def _g(m: float) -> float:
+            return (m ** 3) - f_m * ((m_star + m) ** 2)
+
+        def _dg(m: float) -> float:
+            return 3.0 * (m ** 2) - 2.0 * f_m * (m_star + m)
+
+        m_min = (f_m + math.sqrt(f_m * f_m + 6.0 * f_m * m_star)) / 3.0
+        m_lo = m_min
+        m_hi = max(
+            m_min * 2.0,
+            f_m + math.sqrt(2.0 * f_m * m_star) + (f_m * (m_star ** 2)) ** (1.0 / 3.0),
+            1e-9,
+        )
+        while _g(m_hi) <= 0.0:
+            m_lo = m_hi
+            m_hi *= 2.0
+
+        m_c = m_hi
+        for _ in range(60):
+            g_val = _g(m_c)
+            if g_val == 0.0:
+                break
+            if g_val < 0.0:
+                m_lo = m_c
+            else:
+                m_hi = m_c
+            dg = _dg(m_c)
+            if dg > 0.0:
+                m_newton = m_c - (g_val / dg)
+            else:
+                m_newton = -1.0
+            if m_lo < m_newton < m_hi:
+                m_next = m_newton
+            else:
+                m_next = 0.5 * (m_lo + m_hi)
+            if abs(m_next - m_c) <= 1e-12 * max(m_next, 1e-12):
+                m_c = m_next
+                break
+            m_c = m_next
+        dark_mj = float(m_c * mjup_per_msun)
+
+    adopted = nss_mj if nss_mj is not None else (val_mj if val_mj is not None else dark_mj)
+    return adopted, dark_mj
+
+
+def classify_companion_mass_tier(
+    companion_mass_mjup: float | None,
+    planet_limit_mjup: float = 13.0,
+    bd_limit_mjup: float = 80.0,
+) -> Literal["tier1_planet", "tier2_brown_dwarf", "stellar", "unknown"]:
+    """Split Gaia DR4 companions into Tier-1 Planets (<13 M_J), Tier-2 BDs (13-80 M_J), and Stellar (>=80 M_J)."""
+    if companion_mass_mjup is None or not math.isfinite(float(companion_mass_mjup)):
+        return "unknown"
+    m = float(companion_mass_mjup)
+    if m < planet_limit_mjup:
+        return "tier1_planet"
+    if m < bd_limit_mjup:
+        return "tier2_brown_dwarf"
+    return "stellar"
 
 
 def rank_acceleration_candidates(
     candidates: list[AccelerationCandidate],
     max_tmag_rv_friendly: float = 11.0,
 ) -> list[AccelerationCandidate]:
-    """Mode C ranker: prioritize high-significance Gaia DR4 / HGCA accelerators.
+    """Mode C ranker: prioritize planetary-regime Gaia DR4 / HGCA accelerators.
 
-    Favors bright (T < 11, RV-feasible) stars with multi-sector TESS coverage
-    and strong astrometric acceleration significance.
+    Favors bright (T < 11, RV-feasible) stars with multi-sector TESS coverage,
+    moderate planetary-regime acceleration significance (`~5-50`), and low RUWE
+    (`< 4.0`), down-weighting extreme stellar-binary significances (`> 100`) and
+    high-RUWE binaries (`RUWE >= 4.0`).
     """
     ranked: list[AccelerationCandidate] = []
     for cand in candidates:
-        sig_term = math.log1p(max(0.0, cand.accel_significance))
+        sig = max(0.0, float(cand.accel_significance))
+        # Reward significance up to the planetary/substellar regime (~50), then
+        # softly penalize runaway binary-dominated significances (> 100).
+        sig_capped = min(sig, 50.0)
+        sig_term = math.log1p(sig_capped)
+        if sig > 100.0:
+            sig_term *= 1.0 / (1.0 + math.log10(sig / 100.0))
+        ruwe_mult = 1.0
+        if cand.ruwe is not None and math.isfinite(float(cand.ruwe)):
+            if float(cand.ruwe) >= 4.0:
+                ruwe_mult = 0.25
+            elif float(cand.ruwe) >= 2.5:
+                ruwe_mult = 0.70
         hgca_boost = 1.5 if (cand.hgca_chi2 is not None and cand.hgca_chi2 >= 11.8) else 1.0
         bright_boost = (
             1.5 if (cand.tmag is not None and cand.tmag <= max_tmag_rv_friendly) else 0.7
         )
         sector_term = math.log1p(max(0, cand.n_tess_sectors))
-        score = sig_term * hgca_boost * bright_boost * (0.5 + sector_term)
+        score = sig_term * ruwe_mult * hgca_boost * bright_boost * (0.5 + sector_term)
         ranked.append(cand.model_copy(update={"priority_score": float(score)}))
     ranked.sort(key=lambda c: c.priority_score, reverse=True)
     return ranked

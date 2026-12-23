@@ -260,6 +260,95 @@ class AstrometryPredictTest(parameterized.TestCase):
         self.assertEqual(ranked[0].source_id, 2)
         self.assertEqual(ranked[-1].source_id, 1)
 
+    def test_estimate_astrometric_companion_mass_globally_convergent_across_mass_ratios(self):
+        mjup_per_msun = ap._M_SUN_KG_CONST / ap.M_JUP_KG
+        m_star = 1.0
+        p_days = 500.0
+        p_yr = p_days / 365.25
+        plx_mas = 10.0
+        # Test planet, brown dwarf, solar-mass binary, and high-mass-ratio (2-10 M_sun)
+        # companions where naive Newton-Raphson from the small-mass guess diverges to ~0.
+        cases = [
+            (0.001, "tier1_planet"),
+            (0.010, "tier1_planet"),
+            (0.050, "tier2_brown_dwarf"),
+            (0.500, "stellar"),
+            (1.000, "stellar"),
+            (2.000, "stellar"),
+            (5.000, "stellar"),
+            (10.00, "stellar"),
+        ]
+        for m_true_msun, expected_tier in cases:
+            f_m = (m_true_msun ** 3) / ((m_star + m_true_msun) ** 2)
+            a0_au = (f_m * (p_yr ** 2)) ** (1.0 / 3.0)
+            a0_mas = a0_au * plx_mas
+            adopted, dark = ap.estimate_astrometric_companion_mass_mjup(
+                a0_mas=a0_mas,
+                parallax_mas=plx_mas,
+                period_days=p_days,
+                host_mass_msun=m_star,
+            )
+            self.assertIsNotNone(adopted)
+            self.assertIsNotNone(dark)
+            expected_mj = m_true_msun * mjup_per_msun
+            self.assertAlmostEqual(adopted, expected_mj, delta=1e-4 * expected_mj)
+            self.assertEqual(ap.classify_companion_mass_tier(adopted), expected_tier)
+
+    def test_c4_campbell_mc_propagation_m6_sb1_c1_m2_dark_m8_coverage_and_m9_ranking(self):
+        """Regression tests for C4, M6, C1, M8, and M9 in astrometry_predict."""
+        # C4 + M6: Campbell-only AstroSpectroSB1 with i = 88.5 +/- 4.0 deg must yield
+        # non-degenerate 0 < transit_prob_posterior < 1, non-zero timing uncertainty,
+        # and INFERIOR_RESOLVED conjunction without C/H Thiele-Innes.
+        A, B, F, G, _C, _H = ap.campbell_to_thiele_innes(0.25, math.radians(88.5), math.radians(90.0), math.radians(30.0))
+        orb_camp = ap.GaiaAstrometricOrbit(
+            source_id=606060,
+            ra_deg=270.0,
+            dec_deg=66.5,
+            solution_type="AstroSpectroSB1",
+            a_thiele_mas=float(A),
+            b_thiele_mas=float(B),
+            f_thiele_mas=float(F),
+            g_thiele_mas=float(G),
+            semi_major_axis_mas=0.25,
+            inclination_deg=88.5,
+            arg_periastron_deg=90.0,
+            pos_ascending_node_deg=30.0,
+            campbell_errors=[0.02, 4.0, 12.0, 10.0, 2.0, 0.04, 3.0],
+            conjunction_resolved=True,
+            period_days=250.0,
+            eccentricity=0.15,
+            t_periastron_tcb_days=10.0,
+        )
+        pred_camp = ap.predict_transit_windows(
+            orb_camp,
+            n_samples=20_000,
+            seed=11,
+            tess_sector_intervals=[(1325.0, 1352.0), (1683.0, 1710.0)],
+        )
+        self.assertGreater(pred_camp.transit_prob_posterior, 0.001)
+        self.assertLess(pred_camp.transit_prob_posterior, 0.99)
+        self.assertGreater(len(pred_camp.windows), 0)
+        self.assertTrue(all(w.label == "INFERIOR_RESOLVED" for w in pred_camp.windows))
+        self.assertTrue(all(w.t_conj_err_days > 0.5 for w in pred_camp.windows))
+        self.assertGreaterEqual(pred_camp.tess_coverage_prob, 0.0)
+        self.assertLessEqual(pred_camp.tess_coverage_prob, 1.0)
+
+        # C1: val_m2_dark_mjup is already in jupiterMass (do NOT multiply by 1047.56!)
+        adopted_mj, _ = ap.estimate_astrometric_companion_mass_mjup(
+            a0_mas=0.1, parallax_mas=10.0, period_days=300.0, val_m2_dark_mjup=2.67
+        )
+        self.assertAlmostEqual(adopted_mj, 2.67, places=5)
+
+        # M9: Planetary-regime RUWE < 4 & moderate significance ranks above extreme RUWE=8.5 binary.
+        planet_like = ap.AccelerationCandidate(
+            source_id=101, ra_deg=10.0, dec_deg=10.0, tmag=9.5, accel_significance=15.0, ruwe=1.3, n_tess_sectors=4
+        )
+        binary_like = ap.AccelerationCandidate(
+            source_id=102, ra_deg=10.0, dec_deg=10.0, tmag=9.5, accel_significance=450.0, ruwe=8.5, n_tess_sectors=4
+        )
+        ranked = ap.rank_acceleration_candidates([binary_like, planet_like])
+        self.assertEqual(ranked[0].source_id, 101)
+
 
 if __name__ == "__main__":
     absltest.main()

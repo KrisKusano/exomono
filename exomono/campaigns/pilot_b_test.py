@@ -401,6 +401,49 @@ class PilotBTest(absltest.TestCase):
         self.assertEqual(cell.n_recovered, 0)
         self.assertEqual(cell.median_snr_red, 0.0)
 
+    def test_m7_full_vetting_receives_raw_length_sap_bkg_when_bad_cadences_present(self):
+        """Regression test for M7: pilot_b passes raw-length sap_bkg (not masked length) to full vetting."""
+        tmpdir = Path(self.create_tempdir().full_path)
+        rng = np.random.default_rng(909)
+        t = np.arange(1900.0, 1927.0, 1.0 / 48.0)
+        f = 1.0 + rng.normal(0.0, 2e-4, size=t.size)
+        t0 = 1914.0
+        f[np.abs(t - t0) <= 0.2] -= 0.005
+        q = np.zeros(t.size, dtype=np.int64)
+        q[:15] = 1  # Bad-quality cadences -> len(t_good) != len(raw_t)!
+        sap_bkg = np.full(t.size, 100.0) + rng.normal(0.0, 1.0, size=t.size)
+        sap_bkg[np.abs(t - t0) <= 0.2] += 150.0  # Massive background spike during dip -> FAIL!
+        lc = TessLightCurveData(
+            tic_id=8801,
+            sector=1,
+            author="SPOC",
+            cadence_sec=1800.0,
+            crowdsap=0.95,
+            time_btjd=t.tolist(),
+            flux=f.tolist(),
+            flux_err=[2e-4] * t.size,
+            quality=q.tolist(),
+            sap_bkg=sap_bkg.tolist(),
+        )
+        tgt = ModeBTarget(
+            tic_id=8801, ra_deg=120.0, dec_deg=-60.0, tmag=9.5, logg=4.4,
+            radius_rsun=1.0, radius_is_measured=True, n_sectors=4, sectors=[1],
+        )
+        cfg = config.PipelineConfig(db_path=tmpdir / "m7.db", cache_dir=tmpdir / "c_m7", output_dir=tmpdir / "o_m7")
+        rep = run_scaled_ffi_sweep(
+            targets=[tgt],
+            output_dir=tmpdir / "o_m7",
+            cfg=cfg,
+            min_snr_blind=6.0,
+            lc_fetcher=lambda _t: [lc],
+            sector_predictor=lambda _r, _d: [TessSectorVisibility(sector=1, camera=1, ccd=1, col_pix=50.0, row_pix=50.0)],
+            offline=True,
+            fast_prefilter=False,
+            max_workers=1,
+        )
+        self.assertEqual(len(rep.candidates), 1)
+        self.assertEqual(rep.candidates[0].aggregate_vetting_status, "FAIL")
+
 
 if __name__ == "__main__":
     absltest.main()
