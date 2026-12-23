@@ -31,6 +31,7 @@ from exomono.detect import astrometry_predict as ap
 from exomono.detect import detrend, matched_filter
 from exomono.report.dossier import DossierData, build_triage_index_html
 from exomono.storage import cache_manager, db
+from exomono.vet import instrumental
 from exomono.vet.schema import aggregate_status
 
 
@@ -62,6 +63,7 @@ class PilotCReport(BaseModel):
     n_resolved_tic: int
     n_lightcurves_scanned: int
     n_dip_hits: int
+    n_ccd_coincident_filtered: int = 0
     n_survivors: int
     warnings: list[str] = Field(default_factory=list)
     ranked_top_candidates: list[ap.AccelerationCandidate] = Field(default_factory=list)
@@ -88,6 +90,7 @@ def fetch_hgca_accelerators(
     radius_arcsec: float = 1800.0,
     min_chi2: float = 11.8,
     max_rows: int = 20,
+    http_client: httpx.Client | None = None,
 ) -> list[ap.AccelerationCandidate]:
     """Query VizieR HGCA (`J/ApJS/254/42`) for proper-motion anomaly stars."""
     rows: list[dict[str, Any]] = []
@@ -99,16 +102,23 @@ def fetch_hgca_accelerators(
             radius_arcsec=radius_arcsec,
         )
     else:
-        resp = httpx.get(
-            "https://vizier.cfa.harvard.edu/viz-bin/asu-tsv",
-            params={
-                "-source": "J/ApJS/254/42",
-                "-out.max": str(int(max_rows * 2)),
-                "-sort": "-chi2",
-                "-out": "Gaia,RA_ICRS,DE_ICRS,chi2",
-            },
-            timeout=15.0,
-        )
+        params = {
+            "-source": "J/ApJS/254/42",
+            "-out.max": str(int(max_rows * 2)),
+            "-sort": "-chi2",
+            "-out": "Gaia,RA_ICRS,DE_ICRS,chi2",
+        }
+        if http_client is not None:
+            resp = http_client.get(
+                "https://vizier.cfa.harvard.edu/viz-bin/asu-tsv",
+                params=params,
+            )
+        else:
+            resp = httpx.get(
+                "https://vizier.cfa.harvard.edu/viz-bin/asu-tsv",
+                params=params,
+                timeout=30.0,
+            )
         resp.raise_for_status()
         data_lines = [
             l for l in resp.text.splitlines() if l.strip() and not l.startswith("#")
@@ -150,13 +160,16 @@ def fetch_mode_c_accelerators(
     archive_client: ArchiveClient | None = None,
     max_candidates: int = 20,
     min_significance: float = 5.0,
+    max_significance: float = 50.0,
+    max_ruwe: float = 4.0,
+    http_client: httpx.Client | None = None,
 ) -> tuple[list[ap.AccelerationCandidate], list[str], list[str]]:
-    """Query Gaia DR4 `nss_acceleration*` + VizieR HGCA (`J/ApJS/254/42`)."""
+    """Query Gaia DR4 `nss_acceleration*` (planetary-regime band) + VizieR HGCA (`J/ApJS/254/42`)."""
     warnings: list[str] = []
     discovered = discover_gaia_acceleration_tables(gaia_client)
     raw_cands: list[ap.AccelerationCandidate] = []
 
-    if discovered:
+    if discovered and max_candidates > 0:
         tbl = discovered[0]
         try:
             schema = gaia_client.introspect_table_schema(tbl)
@@ -165,49 +178,86 @@ def fetch_mode_c_accelerators(
                 for c in ("source_id", "ra", "dec", "significance", "gof", "ruwe")
                 if schema.has_column(c)
             ]
-            where_clause = (
-                f" WHERE significance >= {float(min_significance)}"
-                if schema.has_column("significance")
-                else ""
-            )
-            order_clause = (
-                " ORDER BY significance DESC"
-                if schema.has_column("significance")
-                else ""
-            )
+            where_parts: list[str] = []
+            if schema.has_column("significance"):
+                where_parts.append(
+                    f"significance >= {float(min_significance)} AND significance <= {float(max_significance)}"
+                )
+            if schema.has_column("ruwe"):
+                where_parts.append(f"(ruwe IS NULL OR ruwe < {float(max_ruwe)})")
+            where_clause = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+            if schema.has_column("ruwe") and schema.has_column("significance"):
+                cols.append("ABS(significance - 15.0) AS sig_dist")
+                order_clause = " ORDER BY ruwe ASC, sig_dist ASC"
+            elif schema.has_column("significance"):
+                cols.append("ABS(significance - 15.0) AS sig_dist")
+                order_clause = " ORDER BY sig_dist ASC"
+            else:
+                order_clause = ""
             sql = f"SELECT TOP {int(max_candidates)} {', '.join(cols)} FROM {tbl}{where_clause}{order_clause}"
             for r in gaia_client.query_adql(sql):
                 if r.get("source_id") is None or r.get("ra") is None or r.get("dec") is None:
                     continue
+                ruwe_val: float | None = None
+                if r.get("ruwe") is not None:
+                    try:
+                        rv = float(r["ruwe"])
+                        if np.isfinite(rv):
+                            ruwe_val = rv
+                    except (TypeError, ValueError):
+                        ruwe_val = None
                 raw_cands.append(
                     ap.AccelerationCandidate(
                         source_id=int(r["source_id"]),
                         ra_deg=float(r["ra"]),
                         dec_deg=float(r["dec"]),
                         accel_significance=float(r.get("significance") or 0.0),
+                        ruwe=ruwe_val,
                     )
                 )
         except Exception as exc:  # pylint: disable=broad-except
             warnings.append(f"Gaia acceleration query failed on {tbl}: {exc}")
 
-    try:
-        hgca = fetch_hgca_accelerators(archive_client=archive_client, max_rows=max(5, max_candidates // 2))
-        seen = {c.source_id for c in raw_cands}
-        for hc in hgca:
-            if hc.source_id not in seen:
-                raw_cands.append(hc)
-                seen.add(hc.source_id)
-    except Exception as exc:  # pylint: disable=broad-except
-        warnings.append(f"HGCA query failed: {exc}")
+    if max_candidates > 0:
+        try:
+            hgca = fetch_hgca_accelerators(
+                archive_client=archive_client,
+                max_rows=max(5, max_candidates // 2),
+                http_client=http_client,
+            )
+            seen = {c.source_id for c in raw_cands}
+            for hc in hgca:
+                if hc.source_id not in seen:
+                    raw_cands.append(hc)
+                    seen.add(hc.source_id)
+        except Exception as exc:  # pylint: disable=broad-except
+            warnings.append(f"HGCA query failed: {exc}")
 
     return raw_cands, discovered, warnings
+
+
+def _load_db_scanned_tics(store: db.ExoMonoDB) -> set[int]:
+    """Return set of TIC IDs already recorded in `targets` or `candidates` tables."""
+    scanned: set[int] = set()
+    with store.lock:
+        for tbl in ("targets", "candidates"):
+            try:
+                cur = store.connection.execute(f"SELECT DISTINCT tic_id FROM {tbl} WHERE tic_id IS NOT NULL")
+                for row in cur.fetchall():
+                    try:
+                        scanned.add(int(row[0]))
+                    except (TypeError, ValueError):
+                        continue
+            except Exception:  # pylint: disable=broad-except
+                continue
+    return scanned
 
 
 def run_pilot_c_sweep(
     output_dir: str | Path,
     cfg: config.PipelineConfig | None = None,
     candidates: Sequence[ap.AccelerationCandidate] | None = None,
-    max_targets: int = 15,
+    max_targets: int | None = 15,
     gaia_client: gaia_dr4.GaiaDR4Client | None = None,
     archive_client: ArchiveClient | None = None,
     tic_resolver: Callable[[int, float, float], int | None] | None = None,
@@ -217,6 +267,7 @@ def run_pilot_c_sweep(
     resume: bool = False,
     fast_prefilter: bool = True,
     max_workers: int = 1,
+    skip_db_targets: bool = False,
 ) -> PilotCReport:
     """Execute Mode C (Gaia DR4 Acceleration / HGCA) multi-sector TESS sweep."""
     cfg = cfg or config.PipelineConfig()
@@ -239,14 +290,18 @@ def run_pilot_c_sweep(
             max_bytes=int(cfg.cache_max_gb * 1024**3),
         )
         own_g = gaia_client is None and not offline
-        g_cli = gaia_client or (gaia_dr4.GaiaDR4Client(cache=cache, timeout_sec=12.0) if not offline else None)
+        g_cli = gaia_client or (gaia_dr4.GaiaDR4Client(cache=cache, timeout_sec=60.0) if not offline else None)
         own_a = archive_client is None and not offline
-        a_cli = archive_client or (ArchiveClient(timeout_sec=15.0) if own_a else None)
+        a_cli = archive_client or (ArchiveClient(timeout_sec=30.0) if own_a else None)
         t_cli = tess.TessClient(cache=cache) if lc_fetcher is None else None
+        db_scanned_tics: set[int] = _load_db_scanned_tics(store) if skip_db_targets else set()
 
         try:
-            if candidates is not None:
-                raw_cands = list(candidates)[:max_targets]
+            cap = int(max_targets) if (max_targets is not None and max_targets >= 0) else None
+            if cap == 0:
+                raw_cands = []
+            elif candidates is not None:
+                raw_cands = list(candidates)[:cap] if cap is not None else list(candidates)
             elif offline:
                 raw_cands = []
                 warnings.append("Pilot C offline mode with no supplied acceleration candidates.")
@@ -255,7 +310,7 @@ def run_pilot_c_sweep(
                 raw_cands, discovered, c_warns = fetch_mode_c_accelerators(
                     g_cli,
                     archive_client=a_cli,
-                    max_candidates=max_targets,
+                    max_candidates=cap if cap is not None else 200,
                 )
                 warnings.extend(c_warns)
 
@@ -301,10 +356,12 @@ def run_pilot_c_sweep(
                     vis_by_source[e_cand.source_id] = vis
                 enriched_cands.append(e_cand)
 
-            ranked = ap.rank_acceleration_candidates(enriched_cands)[:max_targets]
+            ranked_all = ap.rank_acceleration_candidates(enriched_cands)
+            ranked = ranked_all[:cap] if cap is not None else ranked_all
             n_resolved_tic = sum(1 for c in ranked if c.tic_id is not None)
 
             n_lcs_scanned = checkpoint.counters.get("n_lcs_scanned", 0) if resume else 0
+            n_ccd_coinc_filtered = checkpoint.counters.get("n_ccd_coincident_filtered", 0) if resume else 0
             hits: list[PilotCHitResult] = (
                 [PilotCHitResult.model_validate(h) for h in checkpoint.hits]
                 if resume
@@ -314,11 +371,11 @@ def run_pilot_c_sweep(
 
             n_prefiltered = 0
 
-            def _process_one_candidate(cand: ap.AccelerationCandidate) -> dict[str, Any]:
+            def _scan_one_candidate(cand: ap.AccelerationCandidate) -> dict[str, Any]:
                 local_warnings: list[str] = []
                 local_lcs_scanned = 0
-                prefiltered_items: list[dict[str, Any]] = []
-                vetted_items: list[dict[str, Any]] = []
+                raw_hits: list[dict[str, Any]] = []
+                local_ccd_events: list[instrumental.CcdEvent] = []
 
                 if cand.tic_id is None:
                     return {
@@ -326,15 +383,16 @@ def run_pilot_c_sweep(
                         "mark_done": False,
                         "n_lcs_scanned": 0,
                         "warnings": local_warnings,
-                        "prefiltered_items": prefiltered_items,
-                        "vetted_items": vetted_items,
+                        "raw_hits": raw_hits,
+                        "ccd_events": local_ccd_events,
                     }
                 vis_c = vis_by_source.get(cand.source_id, [])
                 vis_by_sec = {v.sector: v for v in vis_c}
                 all_secs = sorted({v.sector for v in vis_c})
                 y12 = [s for s in all_secs if s <= 26]
                 later = [s for s in all_secs if s > 26]
-                vis_secs = (y12 + later)[:6]
+                # Campaign 3 Phase 0: remove legacy 6-sector cap and scan ALL sectors.
+                vis_secs = y12 + later
                 lc_fetch_failed = False
                 try:
                     if lc_fetcher is not None:
@@ -358,22 +416,28 @@ def run_pilot_c_sweep(
                         "mark_done": False,
                         "n_lcs_scanned": 0,
                         "warnings": local_warnings,
-                        "prefiltered_items": prefiltered_items,
-                        "vetted_items": vetted_items,
+                        "raw_hits": raw_hits,
+                        "ccd_events": local_ccd_events,
                     }
 
                 best_by_sec: dict[int, tess.TessLightCurveData] = {}
                 auth_rank = {"SPOC": 0, "TESS-SPOC": 1, "QLP": 2, "TGLC": 3}
+
+                def _lc_sort_key(item: tess.TessLightCurveData) -> tuple[int, int, float]:
+                    cad = float(item.cadence_sec)
+                    cad_pref = 0 if abs(cad - 120.0) < 5.0 else (1 if cad > 0.0 else 2)
+                    return (
+                        auth_rank.get(item.author.upper(), 9),
+                        cad_pref,
+                        cad if cad > 0.0 else 1e9,
+                    )
+
                 for lc_item in lcs:
                     prev = best_by_sec.get(lc_item.sector)
-                    if prev is None or auth_rank.get(lc_item.author.upper(), 9) < auth_rank.get(prev.author.upper(), 9):
+                    if prev is None or _lc_sort_key(lc_item) < _lc_sort_key(prev):
                         best_by_sec[lc_item.sector] = lc_item
 
-                target_hits_vetted = 0
-                star_cache: dict[int, dict[str, Any]] = {}
                 for lc in best_by_sec.values():
-                    if target_hits_vetted >= 2:
-                        break
                     raw_t = np.asarray(lc.time_btjd, dtype=float)
                     raw_f = np.asarray(lc.flux, dtype=float)
                     raw_fe = np.asarray(lc.flux_err, dtype=float)
@@ -400,9 +464,6 @@ def run_pilot_c_sweep(
                     raw_sap_bkg = np.asarray(lc.sap_bkg, dtype=float) if len(lc.sap_bkg) == len(raw_t) else None
                     raw_pos1 = np.asarray(lc.pos_corr1, dtype=float) if len(lc.pos_corr1) == len(raw_t) else None
                     raw_pos2 = np.asarray(lc.pos_corr2, dtype=float) if len(lc.pos_corr2) == len(raw_t) else None
-                    sap_bkg_g = raw_sap_bkg[g_ord] if raw_sap_bkg is not None else None
-                    pos1_g = raw_pos1[g_ord] if raw_pos1 is not None else None
-                    pos2_g = raw_pos2[g_ord] if raw_pos2 is not None else None
 
                     det = detrend.detrend_lightcurve(t_good, f_good, cfg=cfg.detrend)
                     other_secs = extract_other_sector_raw_series(best_by_sec, lc.sector)
@@ -419,127 +480,37 @@ def run_pilot_c_sweep(
                     ccd_id = vis_sec.ccd if vis_sec is not None else 1
 
                     for hit in cands_found[:2]:
-                        if target_hits_vetted >= 2:
-                            break
-                        target_hits_vetted += 1
-                        cid = f"modec_tic{cand.tic_id}_s{lc.sector}_t{hit.t0_btjd:.2f}"
-                        med_f = float(np.nanmedian(f_good))
-                        fe_norm = (fe_good / med_f) if med_f > 0 else fe_good
-
-                        if fast_prefilter:
-                            pre_checks, pre_status = run_fast_prefilter_checks(
+                        local_ccd_events.append(
+                            instrumental.CcdEvent(
                                 tic_id=cand.tic_id,
-                                t0_btjd=hit.t0_btjd,
-                                duration_hours=hit.duration_hours,
-                                depth_ppm=hit.depth_ppm,
                                 sector=lc.sector,
-                                time_btjd=det.time_btjd,
-                                flux=det.detrended_flux,
-                                flux_err=fe_norm,
-                                quality=q_good,
-                                raw_flux=f_good,
-                                raw_time_btjd=raw_t,
-                                raw_quality=raw_q,
-                                reported_snr_red=hit.snr_red,
-                                extra_sectors=other_secs,
-                                sap_bkg=raw_sap_bkg,
-                                pos_corr1=raw_pos1,
-                                pos_corr2=raw_pos2,
                                 camera=cam_id,
                                 ccd=ccd_id,
-                                host_radius_rsun=None,
-                                cfg=cfg,
+                                t0_btjd=hit.t0_btjd,
+                                duration_hours=hit.duration_hours,
                             )
-                            if pre_status == "FAIL":
-                                prefiltered_items.append(
-                                    {
-                                        "cid": cid,
-                                        "sector": lc.sector,
-                                        "hit": hit,
-                                        "pre_checks": pre_checks,
-                                    }
-                                )
-                                continue
-
-                        telemetry = gather_candidate_telemetry(
-                            tic_id=cand.tic_id,
-                            ra_deg=cand.ra_deg,
-                            dec_deg=cand.dec_deg,
-                            t0_btjd=hit.t0_btjd,
-                            duration_hours=hit.duration_hours,
-                            depth_ppm=hit.depth_ppm,
-                            sector=lc.sector,
-                            gaia_source_id=cand.source_id,
-                            tmag=cand.tmag or 10.0,
-                            gaia_client=g_cli,
-                            tess_client=t_cli,
-                            cfg=cfg,
-                            offline=offline,
-                            star_cache=star_cache,
                         )
-                        local_warnings.extend(telemetry.warnings)
-                        vet_results, post = run_vetting_gauntlet_for_candidate(
-                            tic_id=cand.tic_id,
-                            t0_btjd=hit.t0_btjd,
-                            duration_hours=hit.duration_hours,
-                            depth_ppm=hit.depth_ppm,
-                            sector=lc.sector,
-                            ra_deg=cand.ra_deg,
-                            dec_deg=cand.dec_deg,
-                            tmag=telemetry.tmag,
-                            host_radius_rsun=telemetry.host_radius_rsun,
-                            host_radius_err_rsun=telemetry.host_radius_err_rsun,
-                            host_mass_msun=telemetry.host_mass_msun,
-                            host_logg=telemetry.host_logg,
-                            host_teff_k=telemetry.host_teff_k,
-                            rho_star_cgs=telemetry.rho_star_cgs,
-                            parallax_mas=telemetry.parallax_mas,
-                            ruwe=telemetry.ruwe,
-                            hgca_chi2=cand.hgca_chi2,
-                            grvs_mag=telemetry.grvs_mag,
-                            rv_scatter_kms=telemetry.rv_scatter_kms,
-                            gaia_source_id=telemetry.gaia_source_id,
-                            time_btjd=det.time_btjd,
-                            flux=det.detrended_flux,
-                            flux_err=fe_norm,
-                            quality=q_good,
-                            raw_flux=f_good,
-                            raw_time_btjd=raw_t,
-                            raw_quality=raw_q,
-                            reported_snr_red=hit.snr_red,
-                            extra_sectors=other_secs,
-                            sap_bkg=sap_bkg_g,
-                            pos_corr1=pos1_g,
-                            pos_corr2=pos2_g,
-                            tpf_cube=telemetry.tpf_cube,
-                            tpf_time_btjd=telemetry.tpf_time_btjd,
-                            tpf_quality=telemetry.tpf_quality,
-                            target_col=telemetry.target_col,
-                            target_row=telemetry.target_row,
-                            camera=cam_id,
-                            ccd=ccd_id,
-                            gaia_neighbors=telemetry.gaia_neighbors,
-                            queried_cone_arcsec=telemetry.queried_cone_arcsec,
-                            epoch_rv=telemetry.epoch_rv,
-                            epoch_astro=telemetry.epoch_astro,
-                            epoch_phot=telemetry.epoch_phot,
-                            archive_client=a_cli,
-                            vizier_rows_by_catalog={} if offline else None,
-                            has_high_res_imaging=telemetry.has_high_res_imaging,
-                            cfg=cfg,
-                        )
-                        vetted_items.append(
+                        med_f = float(np.nanmedian(f_good))
+                        fe_norm = (fe_good / med_f) if med_f > 0 else fe_good
+                        raw_hits.append(
                             {
-                                "cid": cid,
                                 "sector": lc.sector,
+                                "author": lc.author,
+                                "crowdsap": lc.crowdsap,
                                 "hit": hit,
-                                "telemetry": telemetry,
-                                "vet_results": vet_results,
-                                "post": post,
                                 "det": det,
                                 "f_good": f_good,
                                 "fe_norm": fe_norm,
                                 "q_good": q_good,
+                                "raw_t": raw_t,
+                                "raw_f": raw_f,
+                                "raw_q": raw_q,
+                                "raw_sap_bkg": raw_sap_bkg,
+                                "raw_pos1": raw_pos1,
+                                "raw_pos2": raw_pos2,
+                                "other_secs": other_secs,
+                                "cam_id": cam_id,
+                                "ccd_id": ccd_id,
                             }
                         )
 
@@ -548,15 +519,216 @@ def run_pilot_c_sweep(
                     "mark_done": True,
                     "n_lcs_scanned": local_lcs_scanned,
                     "warnings": local_warnings,
+                    "raw_hits": raw_hits,
+                    "ccd_events": local_ccd_events,
+                }
+
+            todo_cands = [
+                c
+                for c in ranked
+                if not (resume and checkpoint.is_done(str(c.source_id)))
+                and c.tic_id is not None
+                and not (skip_db_targets and int(c.tic_id) in db_scanned_tics)
+            ]
+            if eff_workers <= 1 or len(todo_cands) <= 1:
+                scan_results = [_scan_one_candidate(c) for c in todo_cands]
+            else:
+                with futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                    scan_results = list(pool.map(_scan_one_candidate, todo_cands))
+
+            all_ccd_events: list[instrumental.CcdEvent] = []
+            for sr in scan_results:
+                all_ccd_events.extend(sr.get("ccd_events", []))
+
+            def _process_one_candidate(scan_res: dict[str, Any]) -> dict[str, Any]:
+                cand: ap.AccelerationCandidate = scan_res["cand"]
+                local_warnings = list(scan_res.get("warnings", []))
+                prefiltered_items: list[dict[str, Any]] = []
+                vetted_items: list[dict[str, Any]] = []
+                star_cache: dict[int, dict[str, Any]] = {}
+                local_ccd_filtered = 0
+
+                # Apply CCD-coincidence filtering BEFORE truncating to top 2 hits so genuine
+                # transits are not displaced by higher-SNR CCD-wide scattered-light glitches.
+                sorted_raw = sorted(
+                    scan_res.get("raw_hits", []),
+                    key=lambda x: x["hit"].snr_red,
+                    reverse=True,
+                )
+                non_coincident_hits: list[dict[str, Any]] = []
+                for item in sorted_raw:
+                    hit = item["hit"]
+                    sec = int(item["sector"])
+                    ccd_chk = instrumental.check_ccd_coincidence(
+                        t0_btjd=hit.t0_btjd,
+                        sector=sec,
+                        camera=item["cam_id"],
+                        ccd=item["ccd_id"],
+                        batch_events=all_ccd_events,
+                        target_tic_id=cand.tic_id,
+                    )
+                    if ccd_chk.status == "FAIL":
+                        local_ccd_filtered += 1
+                        cid = f"modec_tic{cand.tic_id}_s{sec}_t{hit.t0_btjd:.2f}"
+                        prefiltered_items.append(
+                            {
+                                "cid": cid,
+                                "sector": sec,
+                                "hit": hit,
+                                "pre_checks": [ccd_chk],
+                            }
+                        )
+                    else:
+                        non_coincident_hits.append(item)
+
+                top_hits = non_coincident_hits[:2]
+
+                for item in top_hits:
+                    hit = item["hit"]
+                    sec = int(item["sector"])
+                    det = item["det"]
+                    cid = f"modec_tic{cand.tic_id}_s{sec}_t{hit.t0_btjd:.2f}"
+
+                    if fast_prefilter:
+                        pre_checks, pre_status = run_fast_prefilter_checks(
+                            tic_id=cand.tic_id,
+                            t0_btjd=hit.t0_btjd,
+                            duration_hours=hit.duration_hours,
+                            depth_ppm=hit.depth_ppm,
+                            sector=sec,
+                            time_btjd=det.time_btjd,
+                            flux=det.detrended_flux,
+                            flux_err=item["fe_norm"],
+                            quality=item["q_good"],
+                            raw_flux=item["f_good"],
+                            raw_time_btjd=item["raw_t"],
+                            raw_quality=item["raw_q"],
+                            raw_flux_full=item["raw_f"],
+                            reported_snr_red=hit.snr_red,
+                            extra_sectors=item["other_secs"],
+                            sap_bkg=item["raw_sap_bkg"],
+                            pos_corr1=item["raw_pos1"],
+                            pos_corr2=item["raw_pos2"],
+                            ccd_events=all_ccd_events,
+                            camera=item["cam_id"],
+                            ccd=item["ccd_id"],
+                            host_radius_rsun=None,
+                            cfg=cfg,
+                        )
+                        if pre_status == "FAIL":
+                            prefiltered_items.append(
+                                {
+                                    "cid": cid,
+                                    "sector": sec,
+                                    "hit": hit,
+                                    "pre_checks": pre_checks,
+                                }
+                            )
+                            continue
+
+                    telemetry = gather_candidate_telemetry(
+                        tic_id=cand.tic_id,
+                        ra_deg=cand.ra_deg,
+                        dec_deg=cand.dec_deg,
+                        t0_btjd=hit.t0_btjd,
+                        duration_hours=hit.duration_hours,
+                        depth_ppm=hit.depth_ppm,
+                        sector=sec,
+                        gaia_source_id=cand.source_id,
+                        tmag=cand.tmag or 10.0,
+                        gaia_client=g_cli,
+                        tess_client=t_cli,
+                        cfg=cfg,
+                        offline=offline,
+                        star_cache=star_cache,
+                    )
+                    local_warnings.extend(telemetry.warnings)
+                    vet_results, post = run_vetting_gauntlet_for_candidate(
+                        tic_id=cand.tic_id,
+                        t0_btjd=hit.t0_btjd,
+                        duration_hours=hit.duration_hours,
+                        depth_ppm=hit.depth_ppm,
+                        sector=sec,
+                        ra_deg=cand.ra_deg,
+                        dec_deg=cand.dec_deg,
+                        tmag=telemetry.tmag,
+                        host_radius_rsun=telemetry.host_radius_rsun,
+                        host_radius_err_rsun=telemetry.host_radius_err_rsun,
+                        host_mass_msun=telemetry.host_mass_msun,
+                        host_logg=telemetry.host_logg,
+                        host_teff_k=telemetry.host_teff_k,
+                        rho_star_cgs=telemetry.rho_star_cgs,
+                        parallax_mas=telemetry.parallax_mas,
+                        ruwe=telemetry.ruwe,
+                        hgca_chi2=cand.hgca_chi2,
+                        grvs_mag=telemetry.grvs_mag,
+                        rv_scatter_kms=telemetry.rv_scatter_kms,
+                        gaia_source_id=telemetry.gaia_source_id,
+                        time_btjd=det.time_btjd,
+                        flux=det.detrended_flux,
+                        flux_err=item["fe_norm"],
+                        quality=item["q_good"],
+                        raw_flux=item["f_good"],
+                        raw_time_btjd=item["raw_t"],
+                        raw_quality=item["raw_q"],
+                        raw_flux_full=item["raw_f"],
+                        reported_snr_red=hit.snr_red,
+                        extra_sectors=item["other_secs"],
+                        sap_bkg=item["raw_sap_bkg"],
+                        pos_corr1=item["raw_pos1"],
+                        pos_corr2=item["raw_pos2"],
+                        tpf_cube=telemetry.tpf_cube,
+                        tpf_time_btjd=telemetry.tpf_time_btjd,
+                        tpf_quality=telemetry.tpf_quality,
+                        target_col=telemetry.target_col,
+                        target_row=telemetry.target_row,
+                        ccd_events=all_ccd_events,
+                        camera=item["cam_id"],
+                        ccd=item["ccd_id"],
+                        gaia_neighbors=telemetry.gaia_neighbors,
+                        queried_cone_arcsec=telemetry.queried_cone_arcsec,
+                        epoch_rv=telemetry.epoch_rv,
+                        epoch_astro=telemetry.epoch_astro,
+                        epoch_phot=telemetry.epoch_phot,
+                        archive_client=a_cli,
+                        vizier_rows_by_catalog={} if offline else None,
+                        has_high_res_imaging=telemetry.has_high_res_imaging,
+                        primary_author=item["author"],
+                        crowdsap=item.get("crowdsap"),
+                        tess_client=t_cli if not offline else None,
+                        cfg=cfg,
+                    )
+                    vetted_items.append(
+                        {
+                            "cid": cid,
+                            "sector": sec,
+                            "hit": hit,
+                            "telemetry": telemetry,
+                            "vet_results": vet_results,
+                            "post": post,
+                            "det": det,
+                            "f_good": item["f_good"],
+                            "fe_norm": item["fe_norm"],
+                            "q_good": item["q_good"],
+                        }
+                    )
+
+                return {
+                    "cand": cand,
+                    "mark_done": scan_res.get("mark_done", True),
+                    "n_lcs_scanned": scan_res.get("n_lcs_scanned", 0),
+                    "n_ccd_coincident_filtered": local_ccd_filtered,
+                    "warnings": local_warnings,
                     "prefiltered_items": prefiltered_items,
                     "vetted_items": vetted_items,
                 }
 
             def _commit_candidate_result(res: dict[str, Any], idx_done: int) -> None:
-                nonlocal n_lcs_scanned, n_prefiltered
+                nonlocal n_lcs_scanned, n_prefiltered, n_ccd_coinc_filtered
                 cand = res["cand"]
                 warnings.extend(res["warnings"])
                 n_lcs_scanned += int(res["n_lcs_scanned"])
+                n_ccd_coinc_filtered += int(res.get("n_ccd_coincident_filtered", 0))
 
                 for item in res["prefiltered_items"]:
                     n_prefiltered += 1
@@ -725,6 +897,7 @@ def run_pilot_c_sweep(
                 if res["mark_done"]:
                     checkpoint.mark_done(str(cand.source_id))
                     checkpoint.counters["n_lcs_scanned"] = n_lcs_scanned
+                    checkpoint.counters["n_ccd_coincident_filtered"] = n_ccd_coinc_filtered
                     checkpoint.flush()
                 if idx_done % 5 == 0 and not offline:
                     print(
@@ -734,37 +907,20 @@ def run_pilot_c_sweep(
                         flush=True,
                     )
 
-            todo_cands = [
-                c for c in ranked if not (resume and checkpoint.is_done(str(c.source_id))) and c.tic_id is not None
-            ]
-            if eff_workers <= 1 or len(todo_cands) <= 1:
-                for idx_c, cand in enumerate(todo_cands, 1):
-                    res = _process_one_candidate(cand)
+            if eff_workers <= 1 or len(scan_results) <= 1:
+                for idx_c, scan_res in enumerate(scan_results, 1):
+                    res = _process_one_candidate(scan_res)
                     _commit_candidate_result(res, idx_c)
             else:
-                cand_iter = iter(todo_cands)
-                pending: set[futures.Future[dict[str, Any]]] = set()
-                completed_count = 0
                 with futures.ThreadPoolExecutor(max_workers=eff_workers) as pool:
-                    while True:
-                        while len(pending) < eff_workers:
-                            nxt = next(cand_iter, None)
-                            if nxt is None:
-                                break
-                            pending.add(pool.submit(_process_one_candidate, nxt))
-                        if not pending:
-                            break
-                        done_set, pending = futures.wait(
-                            pending, return_when=futures.FIRST_COMPLETED
-                        )
-                        for fut in done_set:
-                            completed_count += 1
-                            try:
-                                res = fut.result()
-                            except Exception as exc:  # pylint: disable=broad-except
-                                warnings.append(f"Mode C worker exception: {exc}")
-                                continue
-                            _commit_candidate_result(res, completed_count)
+                    futs = [pool.submit(_process_one_candidate, sr) for sr in scan_results]
+                    for completed_count, fut in enumerate(futures.as_completed(futs), 1):
+                        try:
+                            res = fut.result()
+                        except Exception as exc:  # pylint: disable=broad-except
+                            warnings.append(f"Mode C worker exception: {exc}")
+                            continue
+                        _commit_candidate_result(res, completed_count)
 
                 # Restore deterministic priority order across parallel completions.
                 cand_rank = {c.source_id: i for i, c in enumerate(ranked)}
@@ -793,6 +949,7 @@ def run_pilot_c_sweep(
         n_resolved_tic=n_resolved_tic,
         n_lightcurves_scanned=n_lcs_scanned,
         n_dip_hits=len(hits),
+        n_ccd_coincident_filtered=n_ccd_coinc_filtered,
         n_survivors=sum(1 for h in hits if h.skeptic_disposition != "REJECT"),
         warnings=warnings,
         ranked_top_candidates=ranked,
@@ -807,7 +964,7 @@ def run_pilot_c_sweep(
         "",
         f"- **Discovered Gaia DR4 Acceleration Tables:** `{discovered}`",
         f"- **Ranked Accelerators:** {report.n_accel_candidates_ranked} | **Resolved TICs:** {report.n_resolved_tic} | **Light Curves Scanned:** {report.n_lightcurves_scanned}",
-        f"- **Dip Hits:** {report.n_dip_hits} | **Non-Rejected Survivors:** {report.n_survivors}",
+        f"- **Dip Hits:** {report.n_dip_hits} | **CCD-Coincident Filtered:** {report.n_ccd_coincident_filtered} | **Non-Rejected Survivors:** {report.n_survivors}",
         "",
     ]
     if ranked:

@@ -19,8 +19,14 @@ from exomono.storage import cache_manager, db
 _CAMPAIGN = flags.DEFINE_enum(
     "campaign",
     "all",
-    ["pilot_a", "pilot_b", "pilot_c", "all"],
-    "Which pilot campaign(s) to execute.",
+    ["pilot_a", "mode_a_v2", "pilot_b", "pilot_c", "all"],
+    "Which campaign mode(s) to execute.",
+)
+_MODE = flags.DEFINE_enum(
+    "mode",
+    None,
+    ["pilot_a", "mode_a_v2", "pilot_b", "pilot_c", "all"],
+    "Optional alias for --campaign (e.g. --mode=mode_a_v2); overrides --campaign when set.",
 )
 _OUTPUT_DIR = flags.DEFINE_string(
     "output_dir",
@@ -63,6 +69,16 @@ _WORKERS = flags.DEFINE_integer(
     "Number of concurrent target workers for Mode A, Mode B, and Mode C sweeps (1 = serial).",
     lower_bound=1,
 )
+_SKIP_DB_TARGETS = flags.DEFINE_boolean(
+    "skip_db_targets",
+    False,
+    "Skip TICs already recorded in ExoMonoDB (avoids re-scanning previously vetted stars).",
+)
+_INCLUDE_TIER2_BD = flags.DEFINE_boolean(
+    "include_tier2_bd",
+    True,
+    "Retain substellar Tier-2 brown dwarfs (13-80 M_J) alongside Tier-1 planets (<13 M_J) in Mode A v2.",
+)
 
 
 def execute_campaigns(
@@ -78,6 +94,8 @@ def execute_campaigns(
     resume: bool = False,
     fast_prefilter: bool = True,
     max_workers: int = 1,
+    skip_db_targets: bool = False,
+    include_tier2_bd: bool = True,
 ) -> dict[str, Any]:
     """Execute selected pilot campaign(s) and persist unified summary artifacts."""
     out_dir = Path(output_dir)
@@ -97,9 +115,10 @@ def execute_campaigns(
         }
     )
 
-    if campaign in ("pilot_a", "all"):
+    if campaign in ("pilot_a", "mode_a_v2", "all"):
+        sub_dir = "mode_a_v2" if campaign == "mode_a_v2" else "pilot_a"
         rep_a = pilot_a.run_pilot_a_sweep(
-            output_dir=out_dir / "pilot_a",
+            output_dir=out_dir / sub_dir,
             cfg=cfg,
             max_targets=max_targets,
             n_mc_samples=mc_samples,
@@ -107,15 +126,22 @@ def execute_campaigns(
             resume=resume,
             fast_prefilter=fast_prefilter,
             max_workers=max_workers,
+            include_tier2_bd=include_tier2_bd,
+            skip_db_targets=skip_db_targets,
         )
-        results["pilot_a"] = {
+        key_a = "mode_a_v2" if campaign == "mode_a_v2" else "pilot_a"
+        results[key_a] = {
             "n_orbits_queried": rep_a.n_orbits_queried,
+            "n_tier1_orbits": rep_a.n_tier1_orbits,
+            "n_tier2_orbits": rep_a.n_tier2_orbits,
             "n_orbits_passing_prob": rep_a.n_orbits_passing_prob,
             "n_resolved_tic": rep_a.n_resolved_tic,
             "n_lightcurves_scanned": rep_a.n_lightcurves_scanned,
             "n_dip_hits": rep_a.n_dip_hits,
+            "n_ccd_coincident_filtered": rep_a.n_ccd_coincident_filtered,
+            "n_duotransit_pairs": rep_a.n_duotransit_pairs,
             "n_survivors": rep_a.n_survivors,
-            "summary_json": str(out_dir / "pilot_a" / "pilot_a_summary.json"),
+            "summary_json": str(out_dir / sub_dir / "pilot_a_summary.json"),
         }
 
     if campaign in ("pilot_b", "all"):
@@ -123,6 +149,10 @@ def execute_campaigns(
             max_targets=max_targets,
             offline=offline,
         )
+        if skip_db_targets and targets_b:
+            with db.ExoMonoDB(cfg.db_path) as store:
+                scanned_tics = pilot_c._load_db_scanned_tics(store)  # pylint: disable=protected-access
+            targets_b = [t for t in targets_b if int(t.tic_id) not in scanned_tics]
         eng_lcs: list[tuple[np.ndarray, np.ndarray]] = []
 
         if not offline and targets_b:
@@ -242,6 +272,7 @@ def execute_campaigns(
             resume=resume,
             fast_prefilter=fast_prefilter,
             max_workers=max_workers,
+            skip_db_targets=skip_db_targets,
         )
         results["pilot_c"] = {
             "discovered_accel_tables": rep_c.discovered_accel_tables,
@@ -249,6 +280,7 @@ def execute_campaigns(
             "n_resolved_tic": rep_c.n_resolved_tic,
             "n_lightcurves_scanned": rep_c.n_lightcurves_scanned,
             "n_dip_hits": rep_c.n_dip_hits,
+            "n_ccd_coincident_filtered": rep_c.n_ccd_coincident_filtered,
             "n_survivors": rep_c.n_survivors,
             "summary_json": str(out_dir / "pilot_c" / "pilot_c_summary.json"),
         }
@@ -263,8 +295,9 @@ def execute_campaigns(
 def main(argv: list[str]) -> None:
     del argv
     cfg = config.load_config_from_flags()
+    active_mode = _MODE.value or _CAMPAIGN.value
     res = execute_campaigns(
-        campaign=_CAMPAIGN.value,
+        campaign=active_mode,
         output_dir=_OUTPUT_DIR.value,
         cfg=cfg,
         max_targets=int(_MAX_TARGETS.value),
@@ -274,12 +307,14 @@ def main(argv: list[str]) -> None:
         resume=bool(_RESUME.value),
         fast_prefilter=bool(_FAST_PREFILTER.value),
         max_workers=int(_WORKERS.value),
+        skip_db_targets=bool(_SKIP_DB_TARGETS.value),
+        include_tier2_bd=bool(_INCLUDE_TIER2_BD.value),
     )
     if cfg.output_format == "json":
         print(json.dumps(res, indent=2))
     else:
-        print(f"# ExoMono Campaign Execution Summary (`{_CAMPAIGN.value}`)")
-        for key in ("pilot_a", "pilot_b", "pilot_c"):
+        print(f"# ExoMono Campaign Execution Summary (`{active_mode}`)")
+        for key in ("mode_a_v2", "pilot_a", "pilot_b", "pilot_c"):
             if key in res:
                 print(f"- **{key}:** `{json.dumps(res[key])}`")
 

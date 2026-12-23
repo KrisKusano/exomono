@@ -327,7 +327,7 @@ def select_mode_b_targets(
             # from Gaia DR4 and resolve exact MAST TIC records via Mast.Catalogs.Tic.Cone.
             if not rows:
                 try:
-                    with gaia_dr4.GaiaDR4Client(http_client=h_cli, timeout_sec=15.0) as g_cli:
+                    with gaia_dr4.GaiaDR4Client(http_client=h_cli, timeout_sec=60.0) as g_cli:
                         g_rows = g_cli.query_adql(
                             f"SELECT TOP {max(20, max_targets * 3)} source_id, ra, dec "
                             f"FROM gaiadr4.gaia_source "
@@ -848,11 +848,13 @@ def run_scaled_ffi_sweep(
             np.ndarray,
             np.ndarray,
             np.ndarray,
+            np.ndarray,
             np.ndarray | None,
             np.ndarray | None,
             np.ndarray | None,
             int,
             int,
+            list[tuple[int, np.ndarray, np.ndarray]],
         ]
     ] = []
     ccd_events: list[instrumental.CcdEvent] = []
@@ -867,7 +869,7 @@ def run_scaled_ffi_sweep(
         )
         t_cli = tess.TessClient(cache=cache) if not offline else None
         own_g = gaia_client is None and not offline
-        g_cli = gaia_client or (gaia_dr4.GaiaDR4Client(cache=cache, timeout_sec=20.0) if not offline else None)
+        g_cli = gaia_client or (gaia_dr4.GaiaDR4Client(cache=cache, timeout_sec=60.0) if not offline else None)
         own_a = archive_client is None and not offline
         a_cli = archive_client or (ArchiveClient(timeout_sec=5.0) if own_a else None)
 
@@ -925,9 +927,9 @@ def run_scaled_ffi_sweep(
                     f_good = raw_f[g_ord]
                     fe_good = raw_fe[g_ord]
                     q_good = raw_q[g_ord]
-                    sap_bkg_g = np.asarray(lc.sap_bkg, dtype=float)[g_ord] if len(lc.sap_bkg) == len(raw_t) else None
-                    pos1_g = np.asarray(lc.pos_corr1, dtype=float)[g_ord] if len(lc.pos_corr1) == len(raw_t) else None
-                    pos2_g = np.asarray(lc.pos_corr2, dtype=float)[g_ord] if len(lc.pos_corr2) == len(raw_t) else None
+                    raw_sap_bkg = np.asarray(lc.sap_bkg, dtype=float) if len(lc.sap_bkg) == len(raw_t) else None
+                    raw_pos1 = np.asarray(lc.pos_corr1, dtype=float) if len(lc.pos_corr1) == len(raw_t) else None
+                    raw_pos2 = np.asarray(lc.pos_corr2, dtype=float) if len(lc.pos_corr2) == len(raw_t) else None
 
                     det = detrend.detrend_lightcurve(t_good, f_good, cfg=det_cfg)
                     hits = matched_filter.scan_single_transits(
@@ -952,7 +954,7 @@ def run_scaled_ffi_sweep(
                             )
                         )
                         local_dets.append(
-                            (tgt, lc, det, hit, raw_t, raw_q, f_good, fe_good, q_good, sap_bkg_g, pos1_g, pos2_g, cam_id, ccd_id, other_secs)
+                            (tgt, lc, det, hit, raw_t, raw_f, raw_q, f_good, fe_good, q_good, raw_sap_bkg, raw_pos1, raw_pos2, cam_id, ccd_id, other_secs)
                         )
                 except Exception as exc:  # pylint: disable=broad-except
                     local_warns.append(f"FFI scan failed for TIC {tgt.tic_id} S{lc.sector}: {exc}")
@@ -999,7 +1001,7 @@ def run_scaled_ffi_sweep(
             n_prefiltered = 0
 
             def _vet_one_detection(item, star_cache: dict[str, Any]):
-                tgt, lc, det, hit, raw_t, raw_q, f_good, fe_good, q_good, sap_bkg_g, pos1_g, pos2_g, cam_id, ccd_id, other_secs = item
+                tgt, lc, det, hit, raw_t, raw_f, raw_q, f_good, fe_good, q_good, raw_sap_bkg, raw_pos1, raw_pos2, cam_id, ccd_id, other_secs = item
                 ccd_chk = instrumental.check_ccd_coincidence(
                     t0_btjd=hit.t0_btjd,
                     sector=lc.sector,
@@ -1014,9 +1016,6 @@ def run_scaled_ffi_sweep(
                 fe_norm = (fe_good / med_f) if med_f > 0 else fe_good
 
                 if fast_prefilter:
-                    raw_sap_bkg = np.asarray(lc.sap_bkg, dtype=float) if len(lc.sap_bkg) == len(raw_t) else None
-                    raw_pos1 = np.asarray(lc.pos_corr1, dtype=float) if len(lc.pos_corr1) == len(raw_t) else None
-                    raw_pos2 = np.asarray(lc.pos_corr2, dtype=float) if len(lc.pos_corr2) == len(raw_t) else None
                     pre_checks, pre_status = run_fast_prefilter_checks(
                         t0_btjd=hit.t0_btjd,
                         duration_hours=hit.duration_hours,
@@ -1028,6 +1027,7 @@ def run_scaled_ffi_sweep(
                         raw_flux=f_good,
                         raw_time_btjd=raw_t,
                         raw_quality=raw_q,
+                        raw_flux_full=raw_f,
                         reported_snr_red=hit.snr_red,
                         extra_sectors=other_secs,
                         sap_bkg=raw_sap_bkg,
@@ -1096,11 +1096,12 @@ def run_scaled_ffi_sweep(
                     raw_flux=f_good,
                     raw_time_btjd=raw_t,
                     raw_quality=raw_q,
+                    raw_flux_full=raw_f,
                     reported_snr_red=hit.snr_red,
                     extra_sectors=other_secs,
-                    sap_bkg=sap_bkg_g,
-                    pos_corr1=pos1_g,
-                    pos_corr2=pos2_g,
+                    sap_bkg=raw_sap_bkg,
+                    pos_corr1=raw_pos1,
+                    pos_corr2=raw_pos2,
                     tpf_cube=telemetry.tpf_cube,
                     tpf_time_btjd=telemetry.tpf_time_btjd,
                     tpf_quality=telemetry.tpf_quality,
@@ -1117,6 +1118,7 @@ def run_scaled_ffi_sweep(
                     archive_client=a_cli,
                     vizier_rows_by_catalog={} if offline else None,
                     has_high_res_imaging=telemetry.has_high_res_imaging,
+                    crowdsap=lc.crowdsap,
                     cfg=cfg,
                 )
                 return ("vetted", cand_id, tgt, lc, det, hit, is_ccd_coincident, vet_results, telemetry, post, cam_id, ccd_id, f_good, fe_norm, q_good)

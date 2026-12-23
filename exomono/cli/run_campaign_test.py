@@ -40,6 +40,45 @@ class RunCampaignCliTest(absltest.TestCase):
         parsed = json.loads((out_dir / "campaign_overview.json").read_text(encoding="utf-8"))
         self.assertEqual(parsed["campaign"], "all")
 
+    def test_execute_campaigns_mode_a_v2_offline(self):
+        tmpdir = Path(self.create_tempdir().full_path)
+        cfg = config.PipelineConfig(cache_dir=tmpdir / "cache")
+        out_dir = tmpdir / "campaigns_v2"
+        res = run_campaign.execute_campaigns(
+            campaign="mode_a_v2",
+            output_dir=out_dir,
+            cfg=cfg,
+            max_targets=5,
+            mc_samples=1000,
+            offline=True,
+            skip_db_targets=True,
+            include_tier2_bd=True,
+        )
+        self.assertIn("mode_a_v2", res)
+        self.assertTrue((out_dir / "mode_a_v2" / "pilot_a_summary.json").exists())
+
+    def test_m9_skip_db_targets_forwarded_to_pilot_c_and_ccd_counter_exposed(self):
+        from unittest import mock
+
+        tmpdir = Path(self.create_tempdir().full_path)
+        cfg = config.PipelineConfig(cache_dir=tmpdir / "cache_m9")
+        out_dir = tmpdir / "campaigns_m9"
+        with mock.patch(
+            "exomono.campaigns.pilot_c.run_pilot_c_sweep",
+            wraps=run_campaign.pilot_c.run_pilot_c_sweep,
+        ) as spy_c:
+            res = run_campaign.execute_campaigns(
+                campaign="pilot_c",
+                output_dir=out_dir,
+                cfg=cfg,
+                max_targets=2,
+                offline=True,
+                skip_db_targets=True,
+            )
+        spy_c.assert_called_once()
+        self.assertTrue(spy_c.call_args.kwargs["skip_db_targets"])
+        self.assertIn("n_ccd_coincident_filtered", res["pilot_c"])
+
 
 if __name__ == "__main__":
     absltest.main()
