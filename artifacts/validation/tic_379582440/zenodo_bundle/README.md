@@ -17,7 +17,7 @@
 From the repository root (with Python 3.12+ and `emcee`, `numpy`, `scipy`, `matplotlib`, `pydantic`, `absl-py` installed):
 
 ```bash
-python artifacts/validation/tic_379582440/reproduce_tic379582440.py
+python artifacts/validation/tic_379582440/zenodo_bundle/reproduce_tic379582440.py
 ```
 
 All random seeds are fixed (`seed=42`) so the MCMC posterior summary, DIA diagnostics, CSV parameter table, and publication figure reproduce deterministically.
