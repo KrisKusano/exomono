@@ -287,6 +287,7 @@ py_library(
     deps = [
         ":init",
         "//exomono/data:gaia_dr4",
+        "//exomono/data:tess",
         "//exomono/vet:deep_validate",
         "//exomono/vet:pixel_vet",
         "@pypi//absl_py",
@@ -294,7 +295,6 @@ py_library(
         "@pypi//lightkurve",
         "@pypi//matplotlib",
         "@pypi//numpy",
-        "@pypi//scipy",
     ],
 )
 
@@ -302,4 +302,16 @@ py_binary(
     name = "validate_candidate",
     srcs = ["validate_candidate.py"],
     deps = [":validate_candidate_lib"],
+)
+
+py_test(
+    name = "validate_candidate_test",
+    size = "small",
+    srcs = ["validate_candidate_test.py"],
+    deps = [
+        ":validate_candidate_lib",
+        "//exomono/vet:deep_validate",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
 )
