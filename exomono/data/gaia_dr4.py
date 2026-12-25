@@ -1149,7 +1149,18 @@ class GaiaDR4Client:
         if self.datalink_circuit_open:
             return None
 
-        products = self.fetch_datalink_products(source_id=source_id, release=release)
+        products: list[GaiaDataLinkProduct] = []
+        links_failed = False
+        try:
+            products = self.fetch_datalink_products(source_id=source_id, release=release)
+        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+            links_failed = True
+            logging.warning(
+                "Gaia DataLink links discovery failed for %s %d (%s); trying direct DATAMODEL_STANDARD URL.",
+                release,
+                source_id,
+                exc,
+            )
         target_token = product_type.lower()
         upper_token = product_type.upper()
         matched = [
@@ -1159,7 +1170,20 @@ class GaiaDR4Client:
             or upper_token in p.access_url.upper()
             or target_token in (p.description or "").lower()
         ]
-        if not matched:
+        if matched:
+            download_url = matched[0].access_url
+            download_params: dict[str, str] | None = None
+        elif links_failed:
+            # Direct ESA DR4 DataLink endpoint using DATAMODEL_STANDARD (INDIVIDUAL deprecated in DR4)
+            base_server = self._datalink_url.split("/datalink/")[0]
+            download_url = f"{base_server}/data"
+            download_params = {
+                "ID": f"{release} {source_id}",
+                "RETRIEVAL_TYPE": upper_token,
+                "DATA_STRUCTURE": "DATAMODEL_STANDARD",
+                "FORMAT": "csv",
+            }
+        else:
             logging.info(
                 "No %s DataLink product found for %s %d.",
                 product_type,
@@ -1175,7 +1199,9 @@ class GaiaDR4Client:
             try:
                 with self._semaphore:
                     resp = self._http.get(
-                        matched[0].access_url, timeout=self._datalink_download_timeout_sec
+                        download_url,
+                        params=download_params,
+                        timeout=self._datalink_download_timeout_sec,
                     )
                 if resp.status_code in _RETRYABLE_TAP_STATUS:
                     if attempt < dl_retries:
@@ -1308,6 +1334,7 @@ def _convert_epoch_time(
     t_val = _pick_float(
         row,
         (
+            "g_obs_time",
             "transit_time",
             "g_transit_time",
             "obs_time_tcb",
@@ -1458,7 +1485,7 @@ def parse_datalink_epoch_table(
             mag = _pick_float(r, ("g_mag", "g_transit_mag", "mag"))
             flux = _pick_float(r, ("g_flux", "g_transit_flux", "flux"))
             flux_err = _pick_float(
-                r, ("g_flux_err", "g_transit_flux_error", "flux_error", "flux_err")
+                r, ("g_flux_error", "g_flux_err", "g_transit_flux_error", "flux_error", "flux_err")
             )
             if flux is None and mag is not None:
                 flux = 10.0 ** (-0.4 * mag)
