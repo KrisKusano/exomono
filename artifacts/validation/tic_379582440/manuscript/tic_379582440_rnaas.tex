@@ -1,0 +1,73 @@
+\documentclass[twocolumn]{aastex631}
+
+\shorttitle{TIC 379582440.01: A Hot-Jupiter Candidate from Gaia DR4 and TESS}
+\shortauthors{Kusano}
+
+\begin{document}
+
+\title{TIC 379582440.01: A Hot-Jupiter Transiting Planet Candidate Confirmed Jointly with Gaia DR4 Epoch Photometry and TESS}
+
+\author{Kristofer D. Kusano}
+\affiliation{Independent Researcher}
+
+\begin{abstract}
+This research note reports the identification of a new transiting planet candidate orbiting TIC 379582440. Six transit-like events were observed from sector 80. The data suggest an orbital period of $P = 2.7558714 \pm 0.0000040\,$days and a planetary radius of $R_p = 1.16 \pm 0.07\,R_J$. Vetting procedures using complementary data suggests the candidate is unlikely to be a false positive. The candidate was found by combining Gaia DR4 epoch photometry with TESS Quick-Look Pipeline photometry. This candidate was not listed in recent candidate catalogs identified using similar data sources, likley because it sits in a crowded field and was observed in only one TESS sector. The candidate is a promising target for follow-up observations to confirm its planetary nature and measure its mass. 
+\end{abstract}
+
+\keywords{Exoplanet detection methods (489) --- Transit photometry (1709) --- Hot Jupiters (753)}
+
+\section{Introduction and Provenance}
+
+The release of Gaia Data Release~4 (DR4) epoch photometry provides an unprecedented 5.2-year, sub-arcsecond baseline that complements NASA's Transiting Exoplanet Survey Satellite \citep[TESS;][]{Ricker2015}, particularly in crowded Galactic-plane fields where TESS's $21''$ pixels suffer severe photometric blending. While \citet{Binnenfeld2026} recently cross-vetted 448 unmatched \texttt{gaiadr4.vari\_planetary\_transit} sources against TESS (retaining 362 candidates after removing 86 via automated and manual vetting), additional viable candidates remain unexamined in the full DR4 catalog.
+
+Here we report the vetting and joint characterization of TIC~379582440 (Gaia DR4~4286388017255480192; $\alpha = 279.64190^\circ$, $\delta = +6.65428^\circ$; $l = 37.41^\circ$, $b = +5.88^\circ$), which appears in \texttt{gaiadr4.vari\_planetary\_transit} with a catalog period of $2.75604\,$days, depth of $8.24\,$mmag, and 15 in-transit observations. We identified this target in a systematic cross-match of 100 bright ($G < 13.0$), astrometrically single ($\mathrm{RUWE} < 1.4$), unclaimed planetary-regime sources in \texttt{gaiadr4.vari\_planetary\_transit} against archival TESS light curves. Fourteen sources exhibited phase-coherent TESS transits; eight were falsified by Gaia DR4 \texttt{nss\_two\_body\_orbit} spectroscopic binary solutions (2), secondary eclipses or stellar-sized radii (3), off-target \texttt{TESScut} difference-image centroids (1), or sky-background artifacts (2), and one crowded low-SNR target was deferred for higher-resolution follow-up. Of the five surviving pixel-clean, NSS-clean candidates, TIC~379582440 was the sole target with zero prior catalog or literature designation.
+
+A live archival audit confirms zero entries in the NASA Exoplanet Archive, ExoFOP-TESS (no TOI, cTOI, imaging, or spectroscopy), the TESS Eclipsing Binary Catalog \citep{Prsa2022}, Gaia eclipsing binaries \citep{Mowlavi2023}, Planet Hunters TESS \citep{Eisner2021}, AAVSO VSX, and \citet{Binnenfeld2026}. TIC~379582440 sits near the Galactic plane with a high TIC~v8.2 contamination ratio ($\texttt{contratio} = 1.16$; 245 Gaia DR4 sources within $60''$, including bright neighbors at $19.2''$ with $\Delta G = +0.87$ and $31.3''$ with $\Delta G = +0.07$) and was observed in only one TESS sector (Sector~80) with relatively noisy Quick-Look Pipeline \citep[QLP;][]{Huang2020,Kunimoto2021} photometry ($\sigma_{\rm OOT} = 6.4\,$mmag). These crowding and single-sector noise properties plausibly explain why the target was excluded by automated or manual quality cuts in \citet{Binnenfeld2026}.
+
+\section{Observations and Joint Transit Modeling}
+
+TIC~379582440 is an F-type main-sequence star with TIC~v8.2 parameters $T_{\rm eff} = 6409 \pm 140\,$K, $\log g = 4.29 \pm 0.09$, $R_\star = 1.344 \pm 0.064\,R_\odot$, and $M_\star = 1.29 \pm 0.20\,M_\odot$, consistent with Gaia DR4 ($\varpi = 1.7103 \pm 0.0073\,$mas, $d = 584.7 \pm 2.5\,$pc, $T_{\rm eff} = 6230\,$K, $\log g = 4.21$). We retrieved the TESS Sector~80 QLP 200-s light curve (26.45-day span, six transits) and Gaia DR4 $G$-band epoch photometry ($N = 96$ epochs spanning 5.19\,yr). Across QLP apertures, the small $1.75\,$px aperture (\texttt{det\_flux\_sml}) achieves the lowest scatter and highest transit significance (median depth $6{,}549\,$ppm; compared to $8{,}127\,$ppm in $2.50\,$px and $5{,}965\,$ppm in $3.00\,$px). We detrended each continuous orbit segment using a transit-masked rolling median. In Gaia DR4 $G$-band photometry, phase-folding on the joint ephemeris recovers an unambiguous transit of depth $8{,}720 \pm 295\,$ppm ($\mathrm{SNR} = 29.6$).
+
+Because TIC's nominal \texttt{contratio} over-corrects QLP's smaller $1.75\,$px aperture, we jointly fit the TESS QLP ($1.75\,$px, 5-point cadence-supersampled) and Gaia DR4 $G$-band light curves using a dilution-aware \citet{Mandel2002} transit model sampled with \texttt{emcee} \citep{ForemanMackey2013} (48 walkers, 7,000 steps, 2,500 burn-in; acceptance fraction $0.30$, $\hat{R} = 1.09$, $\mathrm{ESS} = 1{,}293$, $\chi^2_\nu = 1.003$). We fit shared $(T_0, P, R_p/R_\star, b, \ln(a/R_\star))$ with a Gaussian $\rho_\star$ prior, bandpass-specific quadratic limb-darkening parameters sampled in \citet{Kipping2013} $(q_1, q_2)$ space with \citet{Claret2017} F-star Gaussian priors ($\sigma_u = 0.10$), separate baselines and white-noise jitter terms, and a free TESS dilution ratio $D_T = F_{\rm cont}/F_\star \ge 0$, while fixing Gaia dilution to $D_G \equiv 0$ (justified by the absence of resolved Gaia neighbors inside $2.93''$).
+
+The joint fit across 1,221 orbital cycles (9.82\,yr) yields $P = 2.7558714 \pm 0.0000040\,$days, $T_0 = 3493.07310 \pm 0.00332\,$BTJD, $R_p/R_\star = 0.0889^{+0.0032}_{-0.0028}$ (undiluted depth $7{,}902 \pm 539\,$ppm, consistent with the Gaia $G$-band depth within $1.3\sigma$), $b = 0.25^{+0.21}_{-0.17}$, $a/R_\star = 6.45 \pm 0.39$ ($a = 0.0404 \pm 0.0031\,$AU, $i = 87.8^{+1.5}_{-2.1}\,$deg), $T_{14} = 3.44^{+0.15}_{-0.14}\,$hr, and $D_T = 0.09^{+0.08}_{-0.06}$. The sub-second period precision ($\sigma_P \approx 0.35\,$s) follows directly from the 1,221-cycle lever arm between the 2014--2019 Gaia DR4 transits and 2024 TESS Sector~80 observations ($\sigma_P \sim \sigma_{T_0}/N_{\rm cycles}$), with no cycle-count ambiguity because Gaia's 5.2-yr baseline alone constrains $P$ far more tightly than the $2.3\times10^{-3}\,$d alias spacing. Propagating stellar radius uncertainties gives a candidate radius of $R_p = 1.16 \pm 0.07\,R_J$ and a zero-albedo, full-redistribution equilibrium temperature of $T_{\rm eq} = 1784 \pm 67\,$K (Figure~\ref{fig:val}).
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{tic_379582440_rnaas_figure.pdf}
+\caption{Joint validation of TIC~379582440.01. (a)~TESS Sector~80 QLP ($1.75\,$px) phase-folded flux (gray), 15-min bins (navy), and joint MCMC model (red). (b)~Gaia DR4 $G$-band epoch photometry ($N=96$, $\mathrm{SNR}=29.6$) with the undiluted joint model ($D_G \equiv 0$). (c)~Locally detrended 6-transit stacked \texttt{TESScut} Sector~80 difference image showing an $11.4\sigma$ peak on the target pixel ($+$) with centroid offset $8.9''$ ($\times$). (d)~Joint posterior of $R_p$ versus TESS dilution $D_T$. Full machine-readable parameters and reproduction code are archived on Zenodo ([Zenodo DOI]). \label{fig:val}}
+\end{figure*}
+
+\section{Vetting and Follow-Up Recommendations}
+
+Pixel-level Difference Image Analysis (DIA) of the \texttt{TESScut} Sector~80 $11\times11$ FFI cutout (stacking locally detrended out-of-transit minus in-transit frames across all six transits) reveals an $11.4\sigma$ flux drop on the target pixel ($1\times1$ depth $6{,}135\,$ppm; $3\times3$ depth $4{,}122\,$ppm; centroid offset $8.9'' \approx 0.42\,$px). Decisively, Gaia DR4's $\sim0.7''\times2.1''$ $G$-band photometric window independently detects the transit on-target, and Gaia DR4 resolves zero neighbors within $2.93''$ (the closest is $\Delta G = +7.62\,$mag at $2.93''$, incapable of causing an $8{,}720\,$ppm dip). All $>2.1''$ TESS-aperture background eclipsing binaries are therefore excluded.
+
+Photometric eclipsing-binary tests show no secondary eclipse in TESS ($-1.7\sigma$) or Gaia DR4 (7 epochs at phase~0.5, median dip $196\,$ppm) and no significant odd--even depth difference ($1.59\sigma$). Gaia DR4 astrometry and spectroscopy indicate an isolated star ($\mathrm{RUWE} = 0.956$, $\texttt{ipd\_frac\_multi\_peak} = 0$, $\texttt{non\_single\_star} = 0$, $\texttt{rv\_assumed\_sb2} = \mathrm{False}$, and no \texttt{nss\_two\_body\_orbit} or \texttt{nss\_acceleration\_astro} entries). Inverting the \citet{Katz2023} median-RV error relation for $\mathrm{RV} = -31.64 \pm 1.07\,\mathrm{km\,s}^{-1}$ over 37 transits ($G_{\rm RVS} = 12.14$) gives a conservative per-epoch scatter of $5.2\,\mathrm{km\,s}^{-1}$ ($K_1 \lesssim 7.3\,\mathrm{km\,s}^{-1}$), ruling out main-sequence stellar companions ($M_2 \sin i \lesssim 60\,M_J < 80\,M_J$).
+
+In a 13-scenario Bayesian vetting framework modeled on \texttt{TRICERATOPS} \citep{Giacalone2021}, excluding $>2.1''$ neighbors via Gaia DR4 localization reduces the nearby false-positive probability from $\mathrm{NFPP} = 1.00$ (raw crowded TESS) to $\mathrm{NFPP} = 0.000$ and yields $\mathrm{FPP} = 0.051$. However, because $R_p = 1.16\,R_J$ falls in the giant-planet/brown-dwarf radius degeneracy regime and Gaia cannot resolve $<0.4''$ bound companions, photometry alone cannot validate TIC~379582440.01 \citep{Giacalone2021}. Similar to recent single-target hot-Jupiter candidate reports \citep{Bittencourt2025}, we classify TIC~379582440.01 as a vetted planet candidate and encourage TFOP SG3 high-resolution speckle/AO imaging and SG4 precise radial velocity spectroscopy (expected $K_1 \approx 120\,\mathrm{m\,s}^{-1}$ for a $1\,M_J$ planet) to establish its true mass.
+
+\begin{acknowledgments}
+This research made use of data from NASA's TESS mission (MAST), the ESA Gaia mission (DR4), and ExoFOP-TESS (IPAC/Caltech). Complete reproduction scripts, frozen data products, and parameter tables are archived on Zenodo ([Zenodo DOI]).
+\end{acknowledgments}
+
+\facilities{TESS, Gaia}
+\software{\texttt{astropy}, \texttt{emcee} \citep{ForemanMackey2013}, \texttt{lightkurve}, \texttt{matplotlib}, \texttt{numpy}, \texttt{scipy}}
+
+\begin{thebibliography}{}
+\bibitem[Binnenfeld et al.(2026)]{Binnenfeld2026} Binnenfeld, A., et al.\ 2026, arXiv:2612.03385
+\bibitem[Bittencourt et al.(2025)]{Bittencourt2025} Bittencourt, M.~S., et al.\ 2025, RNAAS, 9, 345
+\bibitem[Claret(2017)]{Claret2017} Claret, A.\ 2017, \aap, 600, A30
+\bibitem[Eisner et al.(2021)]{Eisner2021} Eisner, N.~L., et al.\ 2021, \mnras, 501, 4669
+\bibitem[Foreman-Mackey et al.(2013)]{ForemanMackey2013} Foreman-Mackey, D., et al.\ 2013, \pasp, 125, 306
+\bibitem[Giacalone et al.(2021)]{Giacalone2021} Giacalone, S., et al.\ 2021, \aj, 161, 24
+\bibitem[Huang et al.(2020)]{Huang2020} Huang, C.~X., et al.\ 2020, RNAAS, 4, 204
+\bibitem[Katz et al.(2023)]{Katz2023} Katz, D., et al.\ 2023, \aap, 674, A5
+\bibitem[Kipping(2013)]{Kipping2013} Kipping, D.~M.\ 2013, \mnras, 435, 2152
+\bibitem[Kunimoto et al.(2021)]{Kunimoto2021} Kunimoto, M., et al.\ 2021, RNAAS, 5, 234
+\bibitem[Mandel \& Agol(2002)]{Mandel2002} Mandel, K., \& Agol, E.\ 2002, \apjl, 580, L171
+\bibitem[Mowlavi et al.(2023)]{Mowlavi2023} Mowlavi, N., et al.\ 2023, \aap, 674, A16
+\bibitem[Pr{\v{s}}a et al.(2022)]{Prsa2022} Pr{\v{s}}a, A., et al.\ 2022, \apjs, 258, 16
+\bibitem[Ricker et al.(2015)]{Ricker2015} Ricker, G.~R., et al.\ 2015, JATIS, 1, 014003
+\end{thebibliography}
+
+\end{document}

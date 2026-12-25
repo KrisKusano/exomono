@@ -1,0 +1,72 @@
+{
+  "tic_id": 379582440,
+  "gaia_source_id": 4286388017255480192,
+  "ra_deg": 279.641901500428,
+  "dec_deg": 6.65427655787043,
+  "tess_products": [
+    {
+      "author": "QLP",
+      "mission": "TESS Sector 80",
+      "exptime": 200.0
+    }
+  ],
+  "qlp_meta": {
+    "BESTAP": "2.5:4.0:3.0",
+    "DETMET": "QSP",
+    "LARGEAP": "3.0:4.0:3.0",
+    "RADESYS": "ICRS",
+    "RADIUS": "1.34416",
+    "SECTOR": "80",
+    "SMALLAP": "1.75:4.0:3.0",
+    "TELAPS": "26.451364799792827",
+    "TESSMAG": "12.4358"
+  },
+  "qlp_colnames": [
+    "time",
+    "flux",
+    "flux_err",
+    "cadenceno",
+    "sap_flux",
+    "det_flux",
+    "det_flux_err",
+    "quality",
+    "orbitid",
+    "sap_x",
+    "sap_y",
+    "sap_bkg",
+    "sap_bkg_err",
+    "det_flux_sml",
+    "det_flux_lag",
+    "sys_rm_flux"
+  ],
+  "gaia_source_error": "Server error '503 Service Unavailable' for url 'https://gaia.aip.de/tap/sync'\nFor more information check: https://developer.mozilla.org/en-US/docs/Web/HTTP/Status/503",
+  "neighbors_error": "'GaiaNeighbor' object has no attribute 'g_mag'",
+  "gaia_epoch_phot_n": 96,
+  "ztf_error": "The read operation timed out",
+  "exofop_summary": {
+    "has_toi": false,
+    "has_ctoi": false,
+    "n_imaging": 0,
+    "n_spectroscopy": 0,
+    "n_tseries": 0,
+    "n_notes": 0
+  },
+  "novelty": {
+    "name": "novelty_crossmatch",
+    "status": "PASS",
+    "score": 1.0,
+    "metrics": {
+      "novelty_status": "NOVEL",
+      "is_novel": true,
+      "n_confirmed_planets": 0,
+      "n_tois": 0,
+      "n_ctois": 0,
+      "n_known_ebs": 0,
+      "n_pht_matches": 0,
+      "n_hawthorn24_matches": 0,
+      "n_binnenfeld26_matches": 0,
+      "n_bibcodes": 0
+    },
+    "explanation": "Novel target: no matches across Exoplanet Archive, TOI/CTOI, TESS EB, Gaia VEB, PHT, Hawthorn24, Binnenfeld26, SIMBAD EB/Var, or VSX (bibcodes=0). (warnings: SIMBAD unavailable: The read operation timed out)"
+  }
+}
