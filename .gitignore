@@ -36,3 +36,14 @@ artifacts/real_sky_eval/*.json
 Thumbs.db
 .vscode/
 .idea/
+
+# LaTeX build artifacts (keep .tex source and compiled .pdf)
+*.aux
+*.log
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*.bbl
+*.blg
+*.toc
