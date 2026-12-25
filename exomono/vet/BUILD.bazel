@@ -216,3 +216,29 @@ py_test(
         "@pypi//numpy",
     ],
 )
+
+py_library(
+    name = "deep_validate",
+    srcs = ["deep_validate.py"],
+    deps = [
+        ":fpp",
+        ":init",
+        ":physics",
+        ":pixel_vet",
+        ":schema",
+        "//exomono:constants",
+        "@pypi//numpy",
+        "@pypi//pydantic",
+    ],
+)
+
+py_test(
+    name = "deep_validate_test",
+    size = "medium",
+    srcs = ["deep_validate_test.py"],
+    deps = [
+        ":deep_validate",
+        "@pypi//absl_py",
+        "@pypi//numpy",
+    ],
+)

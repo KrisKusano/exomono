@@ -280,3 +280,26 @@ py_test(
         "@pypi//absl_py",
     ],
 )
+
+py_library(
+    name = "validate_candidate_lib",
+    srcs = ["validate_candidate.py"],
+    deps = [
+        ":init",
+        "//exomono/data:gaia_dr4",
+        "//exomono/vet:deep_validate",
+        "//exomono/vet:pixel_vet",
+        "@pypi//absl_py",
+        "@pypi//httpx",
+        "@pypi//lightkurve",
+        "@pypi//matplotlib",
+        "@pypi//numpy",
+        "@pypi//scipy",
+    ],
+)
+
+py_binary(
+    name = "validate_candidate",
+    srcs = ["validate_candidate.py"],
+    deps = [":validate_candidate_lib"],
+)
