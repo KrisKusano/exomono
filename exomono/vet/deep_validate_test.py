@@ -260,6 +260,62 @@ class DeepValidateTest(absltest.TestCase):
             v_rej, _ = dv.evaluate_disclosure_verdict(m_bad, g_bad, 0.005, 0.0001, sec, oe, 2.0)
             self.assertEqual(v_rej, "REJECT_FALSE_POSITIVE")
 
+    def test_filter_blends_by_gaia_localization(self):
+        b_close = BlendNeighborAssessment(
+            source_id=1, separation_arcsec=1.5, delta_mag=2.0, flux_ratio_to_target=0.16,
+            aperture_psf_fraction=1.0, flux_fraction_in_aperture=0.14,
+            max_apparent_depth_ppm=140000.0, required_eb_depth_frac=0.05, capable_of_causing_dip=True,
+        )
+        b_far = BlendNeighborAssessment(
+            source_id=2, separation_arcsec=19.2, delta_mag=0.87, flux_ratio_to_target=0.45,
+            aperture_psf_fraction=0.7, flux_fraction_in_aperture=0.25,
+            max_apparent_depth_ppm=250000.0, required_eb_depth_frac=0.03, capable_of_causing_dip=True,
+        )
+        # Without Gaia localization, both remain
+        self.assertEqual(len(dv.filter_blends_by_gaia_localization([b_close, b_far], None)), 2)
+        self.assertEqual(len(dv.filter_blends_by_gaia_localization([b_close, b_far], 2.0)), 2)
+        # With strong Gaia DR4 on-target detection (SNR >= 5), >2.1" neighbor is excluded
+        kept = dv.filter_blends_by_gaia_localization([b_close, b_far], 26.1)
+        self.assertEqual([b.source_id for b in kept], [1])
+
+    def test_fit_joint_tess_gaia_mcmc_recovers_dilution_and_period(self):
+        rng = np.random.default_rng(7)
+        p_true = 2.75588
+        t0_true = 3493.083
+        k_true = 0.095
+        b_true = 0.35
+        a_rs_true = 6.9
+        d_tess_true = 0.45
+
+        t_t = np.linspace(3480.0, 3506.0, 1200)
+        f_t = dv.periodic_transit_model_flux(
+            t_t, t0_true, p_true, k_true, b_true, a_rs_true, 0.35, 0.2,
+            contratio=d_tess_true, f0=1.0, exp_time_days=200.0 / 86400.0, n_supersample=3,
+        ) + rng.normal(0.0, 0.001, size=t_t.size)
+
+        # Synthetic Gaia DR4 baseline ~3000 d earlier with 6 in-transit points + 40 OOT
+        t_g_in = t0_true - 1000 * p_true + np.array([-0.04, -0.025, -0.01, 0.005, 0.02, 0.045])
+        t_g_oot = t0_true - 1000 * p_true + rng.uniform(-500.0, 500.0, size=40)
+        t_g = np.concatenate([t_g_in, t_g_oot])
+        f_g = dv.periodic_transit_model_flux(
+            t_g, t0_true, p_true, k_true, b_true, a_rs_true, 0.45, 0.2,
+            contratio=0.0, f0=1.0, exp_time_days=0.0, n_supersample=1,
+        ) + rng.normal(0.0, 0.0005, size=t_g.size)
+        e_g = np.full_like(t_g, 0.0005)
+
+        res, _flat, extras = dv.fit_joint_tess_gaia_mcmc(
+            tess_time_btjd=t_t, tess_flux=f_t, tess_flux_err=np.full_like(t_t, 0.001),
+            gaia_time_btjd=t_g, gaia_flux_rel=f_g, gaia_flux_err_rel=e_g,
+            period_init_days=p_true + 1e-4, t0_init_btjd=t0_true,
+            duration_hours_init=3.2, r_star_rsun=1.34, m_star_msun=1.29,
+            n_walkers=32, n_steps=400, burn_in=150, seed=7,
+        )
+        self.assertTrue(res.period_fitted)
+        self.assertIsNotNone(res.period_err_days)
+        self.assertAlmostEqual(res.period_days, p_true, delta=1e-4)
+        self.assertAlmostEqual(res.k_p50, k_true, delta=0.015)
+        self.assertAlmostEqual(extras["d_tess_p50"], d_tess_true, delta=0.25)
+
 
 if __name__ == "__main__":
     absltest.main()

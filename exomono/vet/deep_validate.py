@@ -748,6 +748,286 @@ def evaluate_disclosure_verdict(
     return "CTOI_ONLY_NEEDS_FOLLOWUP", cautions
 
 
+def filter_blends_by_gaia_localization(
+    blend_assessments: Sequence[pixel_vet.BlendNeighborAssessment],
+    gaia_g_transit_snr: float | None,
+    min_gaia_snr: float = 5.0,
+    gaia_window_arcsec: float = 2.1,
+) -> list[pixel_vet.BlendNeighborAssessment]:
+    """Exclude resolved >2.1\" neighbors when Gaia DR4 epoch photometry confirms on-target transit."""
+    if gaia_g_transit_snr is None or not math.isfinite(gaia_g_transit_snr) or gaia_g_transit_snr < min_gaia_snr:
+        return list(blend_assessments)
+    return [b for b in blend_assessments if b.separation_arcsec <= gaia_window_arcsec]
+
+
+def fit_joint_tess_gaia_mcmc(
+    tess_time_btjd: np.ndarray,
+    tess_flux: np.ndarray,
+    tess_flux_err: np.ndarray | None,
+    gaia_time_btjd: np.ndarray,
+    gaia_flux_rel: np.ndarray,
+    gaia_flux_err_rel: np.ndarray,
+    period_init_days: float,
+    t0_init_btjd: float,
+    duration_hours_init: float,
+    r_star_rsun: float,
+    m_star_msun: float,
+    r_star_err_rsun: float | None = None,
+    m_star_err_msun: float | None = None,
+    tess_exp_time_days: float = 200.0 / SECONDS_PER_DAY,
+    tess_contratio_init: float = 0.45,
+    gaia_contratio: float = 0.0,
+    ld_prior_t: tuple[float, float, float] | None = None,
+    ld_prior_g: tuple[float, float, float] | None = None,
+    n_walkers: int = 48,
+    n_steps: int = 5000,
+    burn_in: int = 1800,
+    seed: int = 42,
+) -> tuple[McmcTransitFitResult, np.ndarray, dict[str, float]]:
+    """Joint dilution-aware Mandel-Agol MCMC across TESS + Gaia DR4 G-band epoch photometry.
+
+    Fits shared (T0, P, k, b, ln(a/R*)) with bandpass-specific Kipping (2013) limb darkening
+    (q1_T, q2_T) and (q1_G, q2_G), a free TESS aperture contamination ratio D_TESS >= 0
+    (with Gaia D_G fixed to `gaia_contratio`), and separate baselines/jitters.
+    """
+    t_t = np.asarray(tess_time_btjd, dtype=float)
+    f_t = np.asarray(tess_flux, dtype=float)
+    ph_t = (t_t - t0_init_btjd) / period_init_days
+    ph_t = ph_t - np.round(ph_t)
+    half_win_ph = max(2.5 * (duration_hours_init / HOURS_PER_DAY) / period_init_days, 0.025)
+    m_t = np.isfinite(t_t) & np.isfinite(f_t) & (np.abs(ph_t) <= half_win_ph)
+    t_t, f_t = t_t[m_t], f_t[m_t]
+    if tess_flux_err is not None:
+        e_t = np.asarray(tess_flux_err, dtype=float)[m_t]
+        med_e = float(np.nanmedian(e_t[np.isfinite(e_t) & (e_t > 0)])) if np.any(e_t > 0) else 5e-3
+        e_t = np.where(np.isfinite(e_t) & (e_t > 0), e_t, med_e)
+    else:
+        oot_t = np.abs(ph_t[m_t]) >= max(0.8 * (duration_hours_init / HOURS_PER_DAY) / period_init_days, 0.01)
+        sig_t = 1.4826 * float(np.nanmedian(np.abs(f_t[oot_t] - np.nanmedian(f_t[oot_t])))) if oot_t.sum() >= 10 else 5e-3
+        e_t = np.full_like(f_t, max(sig_t, 1e-4))
+
+    t_g = np.asarray(gaia_time_btjd, dtype=float)
+    f_g = np.asarray(gaia_flux_rel, dtype=float)
+    e_g = np.asarray(gaia_flux_err_rel, dtype=float)
+    m_g = np.isfinite(t_g) & np.isfinite(f_g) & np.isfinite(e_g) & (e_g > 0)
+    t_g, f_g, e_g = t_g[m_g], f_g[m_g], e_g[m_g]
+
+    r_err = float(r_star_err_rsun) if (r_star_err_rsun is not None and r_star_err_rsun > 0) else 0.08 * r_star_rsun
+    m_err = float(m_star_err_msun) if (m_star_err_msun is not None and m_star_err_msun > 0) else 0.12 * m_star_msun
+    rho_sun_cgs = 1.408
+    rho_obs = rho_sun_cgs * m_star_msun / (r_star_rsun**3)
+    rel_rho_err = math.hypot(m_err / max(m_star_msun, 1e-3), 3.0 * r_err / max(r_star_rsun, 1e-3))
+    rho_err = max(rel_rho_err * rho_obs, 0.05)
+
+    a_rs_init = 4.208 * (m_star_msun ** (1.0 / 3.0) / r_star_rsun) * (period_init_days ** (2.0 / 3.0))
+    # 13-D parameter vector:
+    # [dt0, dp_scaled(1e4*dP), k, b, log_ars, q1_T, q2_T, q1_G, q2_G, d_tess, f0_T, log_jit_T, f0_G, log_jit_G]
+    theta0 = np.array([
+        0.0, 0.0, 0.092, 0.35, math.log(max(a_rs_init, 2.0)),
+        0.30, 0.30, 0.38, 0.35, max(0.05, float(tess_contratio_init)),
+        1.0, math.log(5e-4), 1.0, math.log(3e-4),
+    ], dtype=float)
+    scales = np.array([
+        8e-4, 5e-2, 4e-3, 0.05, 0.03,
+        0.05, 0.05, 0.05, 0.05, 0.05,
+        2e-4, 0.2, 1e-4, 0.2,
+    ], dtype=float)
+    n_dim = theta0.size
+    max_dt0 = max(0.5 * (duration_hours_init / HOURS_PER_DAY), 0.05)
+
+    def log_prob(theta: np.ndarray) -> float:
+        dt0, dp_sc, k, b, log_ars, q1t, q2t, q1g, q2g, d_tess, f0t, lj_t, f0g, lj_g = theta
+        p_cur = period_init_days + dp_sc * 1e-4
+        if abs(dt0) > max_dt0 or abs(dp_sc) > 50.0 or p_cur <= 0.1:
+            return -np.inf
+        if not (0.01 < k < 0.35):
+            return -np.inf
+        if not (0.0 <= b < 1.0 + k):
+            return -np.inf
+        if not (math.log(1.5) < log_ars < math.log(150.0)):
+            return -np.inf
+        if not (0.0 < q1t < 1.0 and 0.0 < q2t < 1.0 and 0.0 < q1g < 1.0 and 0.0 < q2g < 1.0):
+            return -np.inf
+        if not (0.0 <= d_tess <= 5.0):
+            return -np.inf
+        if not (0.99 < f0t < 1.01 and 0.995 < f0g < 1.005):
+            return -np.inf
+        if not (-14.0 < lj_t < -3.0 and -14.0 < lj_g < -4.0):
+            return -np.inf
+
+        a_rs = math.exp(log_ars)
+        if b >= a_rs:
+            return -np.inf
+
+        rho_fit = float(_stellar_density_from_a_over_rs(a_rs, p_cur))
+        lp = -0.5 * ((rho_fit - rho_obs) / rho_err) ** 2 + 3.0 * log_ars
+
+        u1t, u2t = kipping_q_to_u(q1t, q2t)
+        if ld_prior_t is not None:
+            lp += -0.5 * (((u1t - ld_prior_t[0]) / ld_prior_t[2]) ** 2 + ((u2t - ld_prior_t[1]) / ld_prior_t[2]) ** 2)
+        mod_t = periodic_transit_model_flux(
+            t_t, t0_btjd=t0_init_btjd + dt0, period_days=p_cur, k=k, b=b,
+            a_over_rs=a_rs, u1=u1t, u2=u2t, contratio=d_tess, f0=f0t,
+            exp_time_days=tess_exp_time_days, n_supersample=5,
+        )
+        jt = math.exp(lj_t)
+        var_t = e_t * e_t + jt * jt
+        res_t = f_t - mod_t
+        lp += -0.5 * float(np.sum(res_t * res_t / var_t + np.log(2.0 * math.pi * var_t)))
+
+        u1g, u2g = kipping_q_to_u(q1g, q2g)
+        if ld_prior_g is not None:
+            lp += -0.5 * (((u1g - ld_prior_g[0]) / ld_prior_g[2]) ** 2 + ((u2g - ld_prior_g[1]) / ld_prior_g[2]) ** 2)
+        mod_g = periodic_transit_model_flux(
+            t_g, t0_btjd=t0_init_btjd + dt0, period_days=p_cur, k=k, b=b,
+            a_over_rs=a_rs, u1=u1g, u2=u2g, contratio=gaia_contratio, f0=f0g,
+            exp_time_days=0.0, n_supersample=1,
+        )
+        jg = math.exp(lj_g)
+        var_g = e_g * e_g + jg * jg
+        res_g = f_g - mod_g
+        lp += -0.5 * float(np.sum(res_g * res_g / var_g + np.log(2.0 * math.pi * var_g)))
+        return lp
+
+    rng = np.random.default_rng(seed)
+    p0 = np.zeros((n_walkers, n_dim), dtype=float)
+    for w in range(n_walkers):
+        for _ in range(80):
+            cand = theta0 + rng.normal(0.0, scales)
+            cand[3] = abs(cand[3])
+            cand[5:9] = np.clip(cand[5:9], 0.05, 0.95)
+            cand[9] = max(0.01, cand[9])
+            if np.isfinite(log_prob(cand)):
+                p0[w] = cand
+                break
+        else:
+            p0[w] = theta0
+
+    try:
+        import emcee  # type: ignore[import-not-found]
+
+        sampler = emcee.EnsembleSampler(n_walkers, n_dim, log_prob)
+        sampler.run_mcmc(p0, n_steps, progress=False)
+        chain = sampler.get_chain()
+        acc_frac = float(np.mean(sampler.acceptance_fraction))
+        backend = f"emcee-{getattr(emcee, '__version__', 'unknown')}"
+    except ImportError:
+        chain, acc_frac = _run_stretch_move_fallback(log_prob, p0, n_steps=n_steps, seed=seed)
+        backend = "numpy-stretch-move"
+
+    post_chain = chain[burn_in:]
+    max_rhat, min_ess = compute_split_rhat_and_ess(post_chain)
+    flat = post_chain.reshape(-1, n_dim)
+
+    dt0_p16, dt0_p50, dt0_p84 = np.percentile(flat[:, 0], [16, 50, 84])
+    p_samples = period_init_days + flat[:, 1] * 1e-4
+    p_p16, p_p50, p_p84 = np.percentile(p_samples, [16, 50, 84])
+    k_p16, k_p50, k_p84 = np.percentile(flat[:, 2], [16, 50, 84])
+    b_p16, b_p50, b_p84 = np.percentile(flat[:, 3], [16, 50, 84])
+    ars_samples = np.exp(flat[:, 4])
+    ars_p16, ars_p50, ars_p84 = np.percentile(ars_samples, [16, 50, 84])
+    dtess_p16, dtess_p50, dtess_p84 = np.percentile(flat[:, 9], [16, 50, 84])
+    f0t_p50 = float(np.median(flat[:, 10]))
+    jitt_p50 = float(np.median(np.exp(flat[:, 11])))
+    f0g_p50 = float(np.median(flat[:, 12]))
+    jitg_p50 = float(np.median(np.exp(flat[:, 13])))
+
+    sq1t = np.sqrt(np.clip(flat[:, 5], 0.0, 1.0))
+    u1t_p50 = float(np.median(2.0 * sq1t * flat[:, 6]))
+    u2t_p50 = float(np.median(sq1t * (1.0 - 2.0 * flat[:, 6])))
+    sq1g = np.sqrt(np.clip(flat[:, 7], 0.0, 1.0))
+    u1g_p50 = float(np.median(2.0 * sq1g * flat[:, 8]))
+    u2g_p50 = float(np.median(sq1g * (1.0 - 2.0 * flat[:, 8])))
+
+    rho_fit_s = np.asarray(_stellar_density_from_a_over_rs(ars_samples, p_samples), dtype=float)
+    rho_fit_p50 = float(np.median(rho_fit_s))
+
+    rjup_per_rsun = R_SUN_M / R_JUP_M
+    r_star_draws = np.clip(rng.normal(r_star_rsun, r_err, size=flat.shape[0]), 0.05, None)
+    rp_samples = flat[:, 2] * r_star_draws * rjup_per_rsun
+    rp_p16, rp_p50, rp_p84 = np.percentile(rp_samples, [16, 50, 84])
+
+    num_s = np.sqrt(np.maximum(0.0, (1.0 + flat[:, 2]) ** 2 - flat[:, 3] ** 2))
+    den_s = ars_samples * np.sqrt(np.maximum(1e-8, 1.0 - (flat[:, 3] / ars_samples) ** 2))
+    t14_s = (p_samples * HOURS_PER_DAY / math.pi) * np.arcsin(np.minimum(1.0, num_s / den_s))
+    t14_p16, t14_p50, t14_p84 = np.percentile(t14_s, [16, 50, 84])
+    inc_deg_s = np.degrees(np.arccos(np.clip(flat[:, 3] / ars_samples, -1.0, 1.0)))
+    inc_p16, inc_p50, inc_p84 = np.percentile(inc_deg_s, [16, 50, 84])
+
+    best_t = periodic_transit_model_flux(
+        t_t, t0_btjd=t0_init_btjd + float(dt0_p50), period_days=float(p_p50),
+        k=float(k_p50), b=float(b_p50), a_over_rs=float(ars_p50),
+        u1=u1t_p50, u2=u2t_p50, contratio=float(dtess_p50), f0=f0t_p50,
+        exp_time_days=tess_exp_time_days, n_supersample=5,
+    )
+    best_g = periodic_transit_model_flux(
+        t_g, t0_btjd=t0_init_btjd + float(dt0_p50), period_days=float(p_p50),
+        k=float(k_p50), b=float(b_p50), a_over_rs=float(ars_p50),
+        u1=u1g_p50, u2=u2g_p50, contratio=gaia_contratio, f0=f0g_p50,
+        exp_time_days=0.0, n_supersample=1,
+    )
+    chi2 = float(
+        np.sum(((f_t - best_t) / np.sqrt(e_t * e_t + jitt_p50 * jitt_p50)) ** 2)
+        + np.sum(((f_g - best_g) / np.sqrt(e_g * e_g + jitg_p50 * jitg_p50)) ** 2)
+    )
+    dof = max(len(f_t) + len(f_g) - n_dim, 1)
+
+    res = McmcTransitFitResult(
+        sampler_backend=backend,
+        n_walkers=n_walkers,
+        n_steps=n_steps,
+        burn_in=burn_in,
+        acceptance_fraction=acc_frac,
+        max_rhat=max_rhat if np.isfinite(max_rhat) else None,
+        min_ess=min_ess if np.isfinite(min_ess) else None,
+        period_days=float(p_p50),
+        period_err_days=0.5 * float(p_p84 - p_p16),
+        period_fitted=True,
+        t0_p50_btjd=t0_init_btjd + float(dt0_p50),
+        t0_err_days=0.5 * float(dt0_p84 - dt0_p16),
+        f0_p50=f0t_p50,
+        k_p50=float(k_p50),
+        k_err_minus=float(k_p50 - k_p16),
+        k_err_plus=float(k_p84 - k_p50),
+        rp_rjup_p16=float(rp_p16),
+        rp_rjup_p50=float(rp_p50),
+        rp_rjup_p84=float(rp_p84),
+        b_p16=float(b_p16),
+        b_p50=float(b_p50),
+        b_p84=float(b_p84),
+        a_over_rs_p50=float(ars_p50),
+        a_over_rs_err=0.5 * float(ars_p84 - ars_p16),
+        rho_star_fit_cgs=rho_fit_p50,
+        rho_star_obs_cgs=rho_obs,
+        rho_ratio_fit_to_obs=rho_fit_p50 / rho_obs if rho_obs > 0 else None,
+        u1_p50=u1t_p50,
+        u2_p50=u2t_p50,
+        jitter_ppm_p50=jitt_p50 * 1e6,
+        t14_hours_p50=float(t14_p50),
+        reduced_chi2=chi2 / dof,
+        contratio_used=float(dtess_p50),
+    )
+    extras = {
+        "d_tess_p16": float(dtess_p16),
+        "d_tess_p50": float(dtess_p50),
+        "d_tess_p84": float(dtess_p84),
+        "u1_g_p50": u1g_p50,
+        "u2_g_p50": u2g_p50,
+        "f0_g_p50": f0g_p50,
+        "jitter_g_ppm_p50": jitg_p50 * 1e6,
+        "t14_hours_err_minus": float(t14_p50 - t14_p16),
+        "t14_hours_err_plus": float(t14_p84 - t14_p50),
+        "inc_deg_p50": float(inc_p50),
+        "inc_deg_err_minus": float(inc_p50 - inc_p16),
+        "inc_deg_err_plus": float(inc_p84 - inc_p50),
+        "undiluted_depth_ppm_p50": float((k_p50**2) * 1e6),
+        "undiluted_depth_ppm_err": float(2.0 * k_p50 * 0.5 * (k_p84 - k_p16) * 1e6),
+        "n_tess_fit_points": float(len(t_t)),
+        "n_gaia_fit_points": float(len(t_g)),
+    }
+    return res, flat, extras
+
+
 def compute_periodic_fpp(
     period_days: float,
     observed_depth_ppm: float,
