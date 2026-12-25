@@ -213,7 +213,9 @@ def main(_argv) -> None:
     out_dir = Path(_OUTPUT_DIR.value) / f"tic_{tic}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    with gaia_dr4.GaiaDR4Client() as gc, httpx.Client(timeout=30.0) as http:
+    with gaia_dr4.GaiaDR4Client(
+        datalink_timeout_sec=15.0, datalink_download_timeout_sec=45.0
+    ) as gc, httpx.Client(timeout=30.0) as http:
         gaia_tref: float | None = float(_T0_GAIA.value) if _T0_GAIA.value is not None else None
         if gaia_tref is None:
             try:
@@ -606,10 +608,38 @@ def main(_argv) -> None:
             g_ph_h = (((g_t_btjd - mcmc.t0_p50_btjd) / p_use + 0.5) % 1.0 - 0.5) * p_use * 24.0
             g_zm = np.abs(g_ph_h) <= max(3.5 * mcmc.t14_hours_p50, 8.0)
             g_arr = np.asarray(g_vals, dtype=float)
-            g_flux = 10.0 ** (-0.4 * (g_arr - float(np.nanmedian(g_arr)))) if use_mag else (g_arr / float(np.nanmedian(g_arr)))
-            ax.scatter(g_ph_h[g_zm], g_flux[g_zm], s=28, color="#2ca02c", alpha=0.8, label=f"Gaia G (n_in={n_g_in})")
-            ax.axhline(1.0, ls="--", color="gray", lw=0.8)
-            ax.set_title(f"2. Gaia DR4 G-Band Epoch Phot (SNR={g_snr:.1f})" if g_snr is not None else "2. Gaia DR4 Epoch Phot")
+            if use_mag:
+                g_flux = 10.0 ** (-0.4 * (g_arr - float(np.nanmedian(g_arr))))
+                g_ferr = None
+            else:
+                g_med_f = float(np.nanmedian(g_arr))
+                g_flux = g_arr / g_med_f
+                g_ferr = (np.asarray(g_errs, dtype=float) / g_med_f) if g_errs is not None else None
+            if g_ferr is not None:
+                ax.errorbar(
+                    g_ph_h[g_zm], g_flux[g_zm], yerr=g_ferr[g_zm],
+                    fmt="o", ms=5, color="#2ca02c", alpha=0.85, elinewidth=1.0, capsize=2,
+                    label=f"Gaia G (n={n_g_tot}, n_in={n_g_in})",
+                )
+            else:
+                ax.scatter(
+                    g_ph_h[g_zm], g_flux[g_zm], s=28, color="#2ca02c", alpha=0.85,
+                    label=f"Gaia G (n={n_g_tot}, n_in={n_g_in})",
+                )
+            # Overlay undiluted Mandel-Agol model for comparison with Gaia's ~0.7"x2.1" window
+            f_mod_g = dv.periodic_transit_model_flux(
+                mcmc.t0_p50_btjd + t_grid_h / 24.0,
+                t0_btjd=mcmc.t0_p50_btjd, period_days=p_use, k=mcmc.k_p50, b=mcmc.b_p50,
+                a_over_rs=mcmc.a_over_rs_p50, u1=mcmc.u1_p50, u2=mcmc.u2_p50,
+                contratio=0.0, f0=1.0, exp_time_days=0.0, n_supersample=1,
+            )
+            ax.plot(t_grid_h, f_mod_g, color="#d62728", ls="--", lw=1.4, label="Undiluted MCMC model")
+            ax.axhline(1.0, ls=":", color="gray", lw=0.8)
+            ax.set_title(
+                f"2. Gaia DR4 G-Band Epoch Phot ({g_dep_ppm:.0f}±{g_err_ppm:.0f} ppm, SNR={g_snr:.1f})"
+                if (g_snr is not None and g_dep_ppm is not None and g_err_ppm is not None)
+                else "2. Gaia DR4 G-Band Epoch Phot"
+            )
             ax.legend(fontsize=8)
         else:
             ax.text(0.5, 0.5, "Gaia DR4 EPOCH_PHOTOMETRY unavailable", ha="center", va="center", transform=ax.transAxes)
